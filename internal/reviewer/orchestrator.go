@@ -317,130 +317,24 @@ func (o *Orchestrator) Run(ctx context.Context, project any, iid int, action ...
 	// summary table.
 	o.resolvePriorFindings(ctx, state, logger, project, iid)
 
-	// Build the unified rows for the summary table:
-	//   1. New findings (post this run)
-	//   2. Carried-over prior findings (the LLM said still_valid)
-	//   3. Resolved prior findings (the LLM said resolved or
-	//      out_of_scope; included for the operator's history)
-	// Display order: new first, then carried-over, then
-	// resolved. Within each group, sort by file:line for
-	// stable rendering across runs.
-	resolvedEntries := make([]priorResolvedEntry, len(state.priorActions.resolve))
-	for i, pf := range state.priorActions.resolve {
-		resolvedEntries[i] = priorResolvedEntry{
-			Finding:   pf,
-			Status:    state.priorActions.resolveStatuses[i],
-			Rationale: state.priorActions.resolveRationale[i],
-		}
-	}
-	rows := buildSummaryRows(toPost, state.priorActions.carryOver, resolvedEntries)
-
-	// Order: post inline findings FIRST (so we have the
-	// new discussion IDs), then write the summary ONCE
-	// (with the full marker). The previous "post + edit
-	// fill-in" pattern required two round-trips because
-	// the post carried a commit-only marker; the new
-	// "post-findings + single-write" pattern is one
-	// round-trip, since we already know the carried-over
-	// IDs (from the prior summary's
-	// FindingDiscussionIDs) and can collect the new IDs
-	// in the same loop that posts the findings.
-	//
-	// For the prior-edit case: the single write is an
-	// EditSummary (PUT) of the prior note with the new
-	// body. For the first-run case: it's a PostSummary
-	// of a fresh note. Either way, exactly one summary
-	// round-trip.
-	//
-	// The previous `act == "update"` skip (which suppressed
-	// the summary write on push events) has been removed:
-	// the operator wants the summary to always reflect the
-	// current state, and the PUT-based edit doesn't bump
-	// the activity feed the way POST did, so the "fresh
-	// post on every push" spam is gone.
-	var postedFindingIDs []string
-	for _, f := range toPost {
-		meta := changeMetaFor(pathIndex(state.changes), f.File)
-		cmt := buildInlineComment(meta, f)
-		if o.cfg.DryRun {
-			result.Findings = append(result.Findings, PostedFinding{Finding: f, Skipped: true, Reason: "dry-run"})
-			continue
-		}
-		disc, err := o.cfg.GitLab.PostDiscussion(ctx, project, iid, state.mr.DiffRefs, cmt)
-		if err != nil {
-			logger.Warn("inline post failed", "file", f.File, "line", f.Line, "err", err.Error())
-			result.Findings = append(result.Findings, PostedFinding{Finding: f, Skipped: true, Reason: err.Error()})
-			continue
-		}
-		// Capture the discussion ID so the summary
-		// marker (written below) can reference it.
-		// Without this, the next mreview run can
-		// detect "prior summary at this SHA" but cannot
-		// resolve the prior inline findings when the
-		// SHA advances.
-		if disc != nil {
-			postedFindingIDs = append(postedFindingIDs, disc.ID)
-		}
-		result.Findings = append(result.Findings, PostedFinding{Finding: f})
-	}
-
-	// Marker finding-IDs: the next run's "prior findings"
-	// are the inline discussions still open after this
-	// run, i.e. the new IDs we just posted + the
-	// carried-over IDs (the resolved IDs are
-	// auto-collapsed, so the next run's prior-set
-	// shouldn't see them as still-open).
-	markerFindingIDs := append(state.priorActions.carryOverIDs, postedFindingIDs...)
-
-	// Write the summary: edit-in-place when a prior
-	// exists, post-fresh otherwise. One round-trip in
-	// either case. Skipped on dry-run (no findings
-	// were posted, so the body would be empty; the
-	// dry-run path is for testing the orchestrator
-	// without side effects, not for producing a real
-	// summary).
-	if !o.cfg.DryRun {
-		body := renderSummary(state.mr, state.resp.Summary, rows, markerFindingIDs)
-		if state.prior != nil && state.prior.SummaryDiscussionID != "" {
-			// Edit in place. We need the note ID (not
-			// the discussion ID); look it up from the
-			// prior discussion's first note.
-			priorNoteID := int64(0)
-			for _, d := range state.discs {
-				if d.ID == state.prior.SummaryDiscussionID && len(d.Notes) > 0 {
-					priorNoteID = d.Notes[0].ID
-					break
-				}
-			}
-			if priorNoteID > 0 {
-				edited, err := o.cfg.GitLab.EditSummary(ctx, project, iid, priorNoteID, body)
-				if err != nil {
-					logger.Warn("summary edit failed", "err", err.Error())
-				} else {
-					result.Summary = edited
-				}
-			} else {
-				logger.Warn("summary edit skipped: prior note ID not found",
-					"prior_summary_id", state.prior.SummaryDiscussionID,
-				)
-			}
-		} else {
-			note, err := o.cfg.GitLab.PostSummary(ctx, project, iid, body)
-			if err != nil {
-				logger.Warn("post summary failed", "err", err.Error())
-			} else {
-				result.Summary = note
-			}
-		}
-	}
-
-	logger.Info("review complete",
-		"new_findings_posted", len(postedFindingIDs),
-		"prior_findings_carried_over", len(state.priorActions.carryOver),
-		"prior_findings_resolved", len(state.priorActions.resolve),
+	// Phase 8: post inline findings (or record the
+	// skipped/dry-run entries) and capture the discussion
+	// IDs the summary marker needs. Both outcomes land on
+	// state: postedFindings drives Result.Findings,
+	// postedFindingIDs feeds phase 9's marker computation.
+	state.postedFindings, state.postedFindingIDs, err = o.postInlineFindings(
+		ctx, state, logger, project, iid,
 	)
+	if err != nil {
+		return nil, err
+	}
+	result.Findings = state.postedFindings
 
-	return result, nil
+	// Phase 9: build the summary rows, render the body,
+	// post or edit the summary note (depending on
+	// whether a prior summary exists), log completion,
+	// assemble the final Result.
+	return o.writeSummaryAndAssembleResult(ctx, state, logger, project, iid, result)
 }
 
 // applyPolicy runs the loaded policy against the agent's
@@ -1105,6 +999,197 @@ func (o *Orchestrator) resolvePriorFindings(
 			)
 		}
 	}
+}
+
+// postInlineFindings is pipeline phase 8: post the
+// post-dedup, post-policy list to GitLab as inline
+// discussions. Captures the new discussion IDs into
+// state.postedFindingIDs so phase 9 can reference them
+// in the summary marker, and the PostedFinding outcome
+// list into state.postedFindings so Run can populate
+// Result.Findings.
+//
+// Two adjacent design choices:
+//
+//   - Skip-vs-fail: a single failed post logs at warn and
+//     continues; the result is recorded as a PostedFinding
+//     with Skipped=true. The review still posts its
+//     summary. The dedup set (built in phase 5) ensures
+//     a failed post won't be silently retried by the next
+//     run — file:line collisions with a still-prior
+//     finding would skip the re-post, so a transient
+//     network blip is a real silent loss unless the
+//     operator reruns after waiting. That's a known
+//     trade-off; a retry-once wrapper would change it.
+//   - Dry-run: every entry is recorded with Skipped=true
+//     and Reason="dry-run", so the dry-run path still
+//     produces a populated Result.Findings for the
+//     caller to log or assert on.
+//
+// Returns postedFindings, postedIDs, and a wrapped
+// error on the rare case where the GitLab transport
+// itself errors (not the per-finding call — that logs
+// and continues). Today no path returns an error, but
+// the signature reserves the option for future
+// coupling (e.g. an explicit "stop on N failures"
+// operator flag).
+func (o *Orchestrator) postInlineFindings(
+	ctx context.Context,
+	state *runState,
+	logger *slog.Logger,
+	project any,
+	iid int,
+) ([]PostedFinding, []string, error) {
+	toPost := state.decisions.toPost
+	index := pathIndex(state.changes)
+
+	posted := make([]PostedFinding, 0, len(toPost))
+	var ids []string
+
+	for _, f := range toPost {
+		meta := changeMetaFor(index, f.File)
+		cmt := buildInlineComment(meta, f)
+		if o.cfg.DryRun {
+			posted = append(posted, PostedFinding{Finding: f, Skipped: true, Reason: "dry-run"})
+			continue
+		}
+		disc, err := o.cfg.GitLab.PostDiscussion(ctx, project, iid, state.mr.DiffRefs, cmt)
+		if err != nil {
+			logger.Warn("inline post failed", "file", f.File, "line", f.Line, "err", err.Error())
+			posted = append(posted, PostedFinding{Finding: f, Skipped: true, Reason: err.Error()})
+			continue
+		}
+		// Capture the discussion ID so the summary
+		// marker (written below) can reference it.
+		// Without this, the next mreview run can
+		// detect "prior summary at this SHA" but cannot
+		// resolve the prior inline findings when the
+		// SHA advances.
+		if disc != nil {
+			ids = append(ids, disc.ID)
+		}
+		posted = append(posted, PostedFinding{Finding: f})
+	}
+	return posted, ids, nil
+}
+
+// writeSummaryAndAssembleResult is pipeline phase 9:
+// the final step that builds the summary table, posts
+// or edits the summary note, logs "review complete",
+// and returns the assembled Result. The phase is the
+// only one that constructs the Note handle in
+// Result.Summary; every other field of Result is
+// pre-populated by Run (MR / DedupeSize / PolicyError /
+// PolicyWarn) or phase 8 (Findings).
+//
+// Two paths:
+//
+//   - Prior summary exists → PUT the prior note with the
+//     new body (one round-trip; GitLab's activity feed
+//     isn't bumped, which is why the "edit-in-place"
+//     pattern was chosen over post-fresh in commit
+//     history).
+//   - No prior → POST a fresh note (one round-trip).
+//
+// Both paths use renderSummary to build the same body
+// shape. The body length grows monotonically with
+// finding count, but renderSummary's <details> collapse
+// keeps the human-readable summary visible without
+// forcing operators to scroll past a long table.
+//
+// Skipped on --dry-run: no findings were posted, so the
+// summary body would be empty, and we don't want a real
+// post-of-an-empty-summary trailing the dry-run.
+//
+// The "review complete" log line is the operator's
+// confirmation the whole pipeline succeeded end-to-end.
+// It carries three counters that mirror state.postedFindingIDs
+// + state.priorActions so the operator can grep the JSON
+// log for run-completion events and correlate them with
+// later MR activity.
+func (o *Orchestrator) writeSummaryAndAssembleResult(
+	ctx context.Context,
+	state *runState,
+	logger *slog.Logger,
+	project any,
+	iid int,
+	result *Result,
+) (*Result, error) {
+	// Build the unified rows for the summary table:
+	//   1. New findings (post this run)
+	//   2. Carried-over prior findings (the LLM said still_valid)
+	//   3. Resolved prior findings (the LLM said resolved or
+	//      out_of_scope; included for the operator's history)
+	// Display order: new first, then carried-over, then
+	// resolved. Within each group, sort by file:line for
+	// stable rendering across runs.
+	resolvedEntries := make([]priorResolvedEntry, len(state.priorActions.resolve))
+	for i, pf := range state.priorActions.resolve {
+		resolvedEntries[i] = priorResolvedEntry{
+			Finding:   pf,
+			Status:    state.priorActions.resolveStatuses[i],
+			Rationale: state.priorActions.resolveRationale[i],
+		}
+	}
+	rows := buildSummaryRows(state.decisions.toPost, state.priorActions.carryOver, resolvedEntries)
+
+	// Marker finding-IDs: the next run's "prior findings"
+	// are the inline discussions still open after this
+	// run, i.e. the new IDs we just posted + the
+	// carried-over IDs (the resolved IDs are
+	// auto-collapsed, so the next run's prior-set
+	// shouldn't see them as still-open).
+	markerFindingIDs := append(state.priorActions.carryOverIDs, state.postedFindingIDs...)
+
+	// Write the summary: edit-in-place when a prior
+	// exists, post-fresh otherwise. One round-trip in
+	// either case. Skipped on dry-run (no findings
+	// were posted, so the body would be empty; the
+	// dry-run path is for testing the orchestrator
+	// without side effects, not for producing a real
+	// summary).
+	if !o.cfg.DryRun {
+		body := renderSummary(state.mr, state.resp.Summary, rows, markerFindingIDs)
+		if state.prior != nil && state.prior.SummaryDiscussionID != "" {
+			// Edit in place. We need the note ID (not
+			// the discussion ID); look it up from the
+			// prior discussion's first note.
+			priorNoteID := int64(0)
+			for _, d := range state.discs {
+				if d.ID == state.prior.SummaryDiscussionID && len(d.Notes) > 0 {
+					priorNoteID = d.Notes[0].ID
+					break
+				}
+			}
+			if priorNoteID > 0 {
+				edited, err := o.cfg.GitLab.EditSummary(ctx, project, iid, priorNoteID, body)
+				if err != nil {
+					logger.Warn("summary edit failed", "err", err.Error())
+				} else {
+					result.Summary = edited
+				}
+			} else {
+				logger.Warn("summary edit skipped: prior note ID not found",
+					"prior_summary_id", state.prior.SummaryDiscussionID,
+				)
+			}
+		} else {
+			note, err := o.cfg.GitLab.PostSummary(ctx, project, iid, body)
+			if err != nil {
+				logger.Warn("post summary failed", "err", err.Error())
+			} else {
+				result.Summary = note
+			}
+		}
+	}
+
+	logger.Info("review complete",
+		"new_findings_posted", len(state.postedFindingIDs),
+		"prior_findings_carried_over", len(state.priorActions.carryOver),
+		"prior_findings_resolved", len(state.priorActions.resolve),
+	)
+
+	return result, nil
 }
 
 // toPolicyFindings converts reviewer.Finding to policy.Finding.
