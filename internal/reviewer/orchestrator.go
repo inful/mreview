@@ -251,10 +251,12 @@ func (o *Orchestrator) Run(ctx context.Context, project any, iid int, action ...
 	if skip != nil {
 		return skip, nil
 	}
-	mr := prep.mr
-	discs := prep.discs
-	prior := prep.prior
-	priorFindings := prep.priorFindings
+	state := &runState{
+		mr:            prep.mr,
+		discs:         prep.discs,
+		prior:         prep.prior,
+		priorFindings: prep.priorFindings,
+	}
 
 	// Phase 2: workdir preflight. Branch sanity check +
 	// tokensave branch pre-track. Both are side-effect-only
@@ -262,96 +264,24 @@ func (o *Orchestrator) Run(ctx context.Context, project any, iid int, action ...
 	// never mutate the pipeline's input state, so no error
 	// return value. Skipped when WorkDir is empty or the MR
 	// has no source branch.
-	o.preflightWorkdir(logger, mr)
+	o.preflightWorkdir(logger, state.mr)
 
-	changes, err := o.cfg.GitLab.FetchChanges(ctx, project, iid)
-	if err != nil {
-		return nil, fmt.Errorf("orchestrator: fetch changes: %w", err)
-	}
-	logger.Info("fetched changes", "files", len(changes))
-
-	// Chunk via the diff package. ChangeFile satisfies
-	// diff.Source via the changeFileSource adapter (defined
-	// in this package).
-	srcs := make([]diff.Source, len(changes))
-	for i := range changes {
-		srcs[i] = changeFileSource{cf: &changes[i]}
+	// Phase 3: fetch the per-file diff from GitLab and chunk
+	// it for the prompt.
+	if err := o.fetchChangesAndChunk(ctx, state, logger, project, iid); err != nil {
+		return nil, err
 	}
 
-	chunks, err := diff.ChunkByFile(srcs, 200_000) // 200KB default; PR #5 will wire up the operator flag
-	if err != nil {
-		return nil, fmt.Errorf("orchestrator: chunk diff: %w", err)
-	}
-	logger.Info("chunked diff", "chunks", len(chunks))
-
-	// Build the prompt.
-	meta := prompts.ReviewMetadata{
-		IID:          int64(mr.IID),
-		Title:        mr.Title,
-		Description:  mr.Description,
-		Author:       mr.Author.Username,
-		SourceBranch: mr.SourceBranch,
-		TargetBranch: mr.TargetBranch,
-	}
-	artifactSet := o.cfg.Artifacts
-	if artifactSet == nil {
-		// Empty set — the prompt still renders the artifact
-		// block with all "NOT AVAILABLE" markers so the agent
-		// can distinguish "no artifacts configured" from
-		// "missing artifacts that should have been here".
-		artifactSet = &artifact.Set{}
-	}
-	// Convert the reviewer's PriorFinding (which carries
-	// GitLab plumbing) to the prompts-package PriorFinding
-	// (which doesn't import internal/gitlab). The
-	// conversion drops the GitLab IDs — the LLM doesn't
-	// need them, the orchestrator keeps them on the
-	// reviewer-side copy for resolve-after-the-fact.
-	promptPrior := make([]prompts.PriorFinding, len(priorFindings))
-	for i, pf := range priorFindings {
-		promptPrior[i] = prompts.PriorFinding{
-			File:       pf.File,
-			Line:       pf.Line,
-			Severity:   "",
-			Category:   "",
-			Body:       pf.Body,
-			Suggestion: pf.Suggestion,
-		}
-	}
-	userPrompt := prompts.ReviewUserPrompt(meta, chunks, *artifactSet, promptPrior)
-
-	// Run the harness agent.
-	logger.Info("running review agent", "system_prompt_bytes", len(prompts.ReviewSystemPrompt()), "user_prompt_bytes", len(userPrompt))
-	raw, err := o.cfg.Runner.RunSync(ctx, prompts.ReviewSystemPrompt(), userPrompt)
-	if err != nil {
-		return nil, fmt.Errorf("orchestrator: runner: %w", err)
-	}
-
-	// Optional: dump the raw LLM response to stderr so an
-	// operator can see exactly what the model emitted when
-	// the parser rejects it. Independent of the slog level
-	// (this is meant for raw bytes, not structured logging)
-	// and of --dry-run (which suppresses downstream effects).
-	if o.cfg.DebugLLM {
-		body := raw
-		if body == "" {
-			body = "(empty response)"
-		}
-		fmt.Fprintf(os.Stderr,
-			"\n=== mreview --debug-llm: raw LLM response (mr=%d, %d bytes) ===\n%s\n=== end --debug-llm ===\n",
-			mr.IID, len(raw), body,
-		)
-	}
-
-	// Parse the response.
-	resp, err := ParseReviewResponse(raw)
-	if err != nil {
-		return nil, fmt.Errorf("orchestrator: parse: %w", err)
+	// Phase 4: build the prompts, run the harness agent,
+	// dump the raw response (when --debug-llm), parse the
+	// JSON.
+	if err := o.invokeAgent(ctx, state, logger); err != nil {
+		return nil, err
 	}
 
 	// Apply policy.
 	policyInput := policy.Input{
-		Findings: toPolicyFindings(resp.Findings),
+		Findings: toPolicyFindings(state.resp.Findings),
 	}
 	policyRes := o.applyPolicy(policyInput)
 	logger.Info("policy applied",
@@ -368,28 +298,28 @@ func (o *Orchestrator) Run(ctx context.Context, project any, iid int, action ...
 	// the set; we want the LLM to be free to surface a new
 	// finding at the same location if one really exists.
 	//
-	// If we already fetched `discs` above (for the
+	// If we already fetched `state.discs` above (for the
 	// commit-level dedup), reuse that list. Otherwise
 	// (NoDedup set, or the prior-fetch failed) make the
-	// call now. Either way, the same `discs` list is also
-	// used later to resolve the prior findings the LLM
+	// call now. Either way, the same `state.discs` list is
+	// also used later to resolve the prior findings the LLM
 	// marks resolved / out_of_scope.
-	if discs == nil {
+	if state.discs == nil {
 		var derr error
-		discs, derr = o.cfg.GitLab.ListDiscussions(ctx, project, iid)
+		state.discs, derr = o.cfg.GitLab.ListDiscussions(ctx, project, iid)
 		if derr != nil {
 			logger.Warn("dedupe fetch failed; proceeding without dedupe", "err", derr.Error())
-			discs = nil
+			state.discs = nil
 		}
 	}
-	priorLocs := findPriorFindingLocations(discs, o.cfg.BotUsername)
+	priorLocs := findPriorFindingLocations(state.discs, o.cfg.BotUsername)
 	logger.Info("dedupe set built (file:line, unresolved prior)",
 		"size", priorLocs.Size(),
 	)
 	toPost := dedupFindingsByFileLine(policyRes.Findings, priorLocs, logger)
 
 	result := &Result{
-		MR:          mr,
+		MR:          state.mr,
 		Findings:    make([]PostedFinding, 0, len(toPost)),
 		DedupeSize:  priorLocs.Size(),
 		PolicyError: policyRes.HasError,
@@ -403,7 +333,7 @@ func (o *Orchestrator) Run(ctx context.Context, project any, iid int, action ...
 	// still_valid (the safe default — the LLM's silence
 	// shouldn't trigger an auto-resolve the operator didn't
 	// ask for).
-	priorActions := classifyPriorFindings(resp.PriorFindings, priorFindings, logger)
+	priorActions := classifyPriorFindings(state.resp.PriorFindings, state.priorFindings, logger)
 
 	// Decision-API agreement log. When Config.Decision is
 	// set, call it for each prior finding and log the
@@ -415,7 +345,7 @@ func (o *Orchestrator) Run(ctx context.Context, project any, iid int, action ...
 	// path, (c) add a confidence threshold below which we
 	// fall back to the LLM verdict. Today: log only.
 	if o.cfg.Decision != nil {
-		for _, pf := range priorFindings {
+		for _, pf := range state.priorFindings {
 			ctxCall, cancel := context.WithTimeout(ctx, 10*time.Second)
 			dec, derr := o.cfg.Decision.ClassifyPrior(ctxCall, decision.PriorInput{
 				File:      pf.File,
@@ -514,13 +444,13 @@ func (o *Orchestrator) Run(ctx context.Context, project any, iid int, action ...
 	// post on every push" spam is gone.
 	var postedFindingIDs []string
 	for _, f := range toPost {
-		meta := changeMetaFor(pathIndex(changes), f.File)
+		meta := changeMetaFor(pathIndex(state.changes), f.File)
 		cmt := buildInlineComment(meta, f)
 		if o.cfg.DryRun {
 			result.Findings = append(result.Findings, PostedFinding{Finding: f, Skipped: true, Reason: "dry-run"})
 			continue
 		}
-		disc, err := o.cfg.GitLab.PostDiscussion(ctx, project, iid, mr.DiffRefs, cmt)
+		disc, err := o.cfg.GitLab.PostDiscussion(ctx, project, iid, state.mr.DiffRefs, cmt)
 		if err != nil {
 			logger.Warn("inline post failed", "file", f.File, "line", f.Line, "err", err.Error())
 			result.Findings = append(result.Findings, PostedFinding{Finding: f, Skipped: true, Reason: err.Error()})
@@ -554,14 +484,14 @@ func (o *Orchestrator) Run(ctx context.Context, project any, iid int, action ...
 	// without side effects, not for producing a real
 	// summary).
 	if !o.cfg.DryRun {
-		body := renderSummary(mr, resp.Summary, rows, markerFindingIDs)
-		if prior != nil && prior.SummaryDiscussionID != "" {
+		body := renderSummary(state.mr, state.resp.Summary, rows, markerFindingIDs)
+		if state.prior != nil && state.prior.SummaryDiscussionID != "" {
 			// Edit in place. We need the note ID (not
 			// the discussion ID); look it up from the
 			// prior discussion's first note.
 			priorNoteID := int64(0)
-			for _, d := range discs {
-				if d.ID == prior.SummaryDiscussionID && len(d.Notes) > 0 {
+			for _, d := range state.discs {
+				if d.ID == state.prior.SummaryDiscussionID && len(d.Notes) > 0 {
 					priorNoteID = d.Notes[0].ID
 					break
 				}
@@ -575,7 +505,7 @@ func (o *Orchestrator) Run(ctx context.Context, project any, iid int, action ...
 				}
 			} else {
 				logger.Warn("summary edit skipped: prior note ID not found",
-					"prior_summary_id", prior.SummaryDiscussionID,
+					"prior_summary_id", state.prior.SummaryDiscussionID,
 				)
 			}
 		} else {
@@ -650,6 +580,59 @@ type reviewPrefetch struct {
 	discs         []gitlab.Discussion
 	prior         *PriorReview
 	priorFindings []PriorFinding
+}
+
+// runState is the mutable scratch space a single Run
+// shares across every pipeline phase. Each phase reads
+// the inputs it needs and writes its own outputs; later
+// phases consume those outputs.
+//
+// Field provenance:
+//
+//   - mr, discs, prior, priorFindings: populated by Run
+//     from the phase-1 reviewPrefetch (which itself may be
+//     nil-filled when NoDedup is set or ListDiscussions
+//     soft-fails; downstream phases tolerate that).
+//   - changes, chunks: phase 3 outputs.
+//   - raw, resp: phase 4 outputs. raw is kept on state so
+//     a future phase can reach the unparsed response; today
+//     only resp is read downstream.
+//   - decisions: phase 5 outputs.
+//   - priorActions: phase 6 outputs.
+//   - postedFindingIDs, postedFindings: phase 8 outputs.
+//   - summaryNote: phase 9 output.
+type runState struct {
+	mr            *gitlab.MergeRequest
+	discs         []gitlab.Discussion
+	prior         *PriorReview
+	priorFindings []PriorFinding
+
+	changes []gitlab.ChangeFile
+	chunks  []diff.Chunk
+
+	raw  string
+	resp *ReviewResponse
+
+	decisions *reviewDecisions
+
+	priorActions priorActions
+
+	postedFindingIDs []string
+	postedFindings   []PostedFinding
+}
+
+// reviewDecisions is the bundle phase 5 (applyPolicyAndDedup)
+// produces. Three coupled outputs:
+//
+//   - policyRes: pass-through to Result.PolicyError / .PolicyWarn.
+//   - priorLocs: pass-through to Result.DedupeSize; also used
+//     by the file:line dedup itself.
+//   - toPost: the post-dedup, post-policy list the orchestrator
+//     actually posts to GitLab.
+type reviewDecisions struct {
+	policyRes policy.Result
+	priorLocs *fileLineSet
+	toPost    []Finding
 }
 
 // fetchMRAndDedupPrefetch is pipeline phase 1: fetch the MR
@@ -851,6 +834,155 @@ func (o *Orchestrator) preflightWorkdir(logger *slog.Logger, mr *gitlab.MergeReq
 			)
 		}
 	}
+}
+
+// fetchChangesAndChunk is pipeline phase 3: pull the MR's
+// per-file diff from GitLab and chunk it for the LLM
+// prompt. Both outputs land on state because the
+// downstream phases need them separately:
+//
+//   - state.changes is keyed by file path; the post-findings
+//     phase uses it to look up file metadata (DiffRefs,
+//     NewFile / DeletedFile) when building each inline
+//     comment.
+//   - state.chunks is the bounded list the prompt renderer
+//     threads into the user prompt. The 200 KB cap matches
+//     the documented default; making it operator-controlled
+//     is a follow-up.
+//
+// The diff.Source adapter (changeFileSource) wraps each
+// ChangeFile so it satisfies diff.Source without forcing a
+// new field shape. The wrapper lives in this package so
+// internal/diff never imports internal/gitlab.
+//
+// Failure modes wrap GitLab's error with the standard
+// "orchestrator: …" prefix the rest of the pipeline uses,
+// so callers' log/error formatting stays uniform.
+func (o *Orchestrator) fetchChangesAndChunk(
+	ctx context.Context,
+	state *runState,
+	logger *slog.Logger,
+	project any,
+	iid int,
+) error {
+	changes, err := o.cfg.GitLab.FetchChanges(ctx, project, iid)
+	if err != nil {
+		return fmt.Errorf("orchestrator: fetch changes: %w", err)
+	}
+	logger.Info("fetched changes", "files", len(changes))
+
+	srcs := make([]diff.Source, len(changes))
+	for i := range changes {
+		srcs[i] = changeFileSource{cf: &changes[i]}
+	}
+	chunks, err := diff.ChunkByFile(srcs, 200_000) // 200KB default
+	if err != nil {
+		return fmt.Errorf("orchestrator: chunk diff: %w", err)
+	}
+	logger.Info("chunked diff", "chunks", len(chunks))
+
+	state.changes = changes
+	state.chunks = chunks
+	return nil
+}
+
+// invokeAgent is pipeline phase 4: build the prompts, run
+// the harness agent, optionally dump the raw response to
+// stderr, then parse the JSON envelope.
+//
+// Three outputs land on state:
+//
+//   - state.raw is kept for downstream debug / future
+//     "save full transcript" plumbing; today nothing
+//     reads it but a future phase might.
+//   - state.resp is the parsed ReviewResponse every
+//     downstream phase operates on (policy input, dedup
+//     gate, prior-classify, summary body).
+//
+// The DebugLLM dump fires BEFORE parsing — when the
+// parser rejects the response, the operator sees exactly
+// what the model emitted (full reasoning + the malformed
+// JSON), not just the parser's complaint. Independent of
+// slog level (the body can be multi-MB and is meant for
+// raw debugging) and of --dry-run (which only suppresses
+// GitLab side-effects, not the dump).
+//
+// Parse error wraps the underlying message without an
+// extra "parse: " prefix — see ParseReviewResponse's
+// docstring for the rationale.
+func (o *Orchestrator) invokeAgent(
+	ctx context.Context,
+	state *runState,
+	logger *slog.Logger,
+) error {
+	mr := state.mr
+
+	meta := prompts.ReviewMetadata{
+		IID:          int64(mr.IID),
+		Title:        mr.Title,
+		Description:  mr.Description,
+		Author:       mr.Author.Username,
+		SourceBranch: mr.SourceBranch,
+		TargetBranch: mr.TargetBranch,
+	}
+
+	artifactSet := o.cfg.Artifacts
+	if artifactSet == nil {
+		// Empty set — the prompt still renders the artifact
+		// block with all "NOT AVAILABLE" markers so the agent
+		// can distinguish "no artifacts configured" from
+		// "missing artifacts that should have been here".
+		artifactSet = &artifact.Set{}
+	}
+
+	// Convert the reviewer's PriorFinding (which carries
+	// GitLab plumbing) to the prompts-package PriorFinding
+	// (which doesn't import internal/gitlab). The
+	// conversion drops the GitLab IDs — the LLM doesn't
+	// need them, the orchestrator keeps them on the
+	// reviewer-side copy for resolve-after-the-fact.
+	promptPrior := make([]prompts.PriorFinding, len(state.priorFindings))
+	for i, pf := range state.priorFindings {
+		promptPrior[i] = prompts.PriorFinding{
+			File:       pf.File,
+			Line:       pf.Line,
+			Severity:   "",
+			Category:   "",
+			Body:       pf.Body,
+			Suggestion: pf.Suggestion,
+		}
+	}
+
+	userPrompt := prompts.ReviewUserPrompt(meta, state.chunks, *artifactSet, promptPrior)
+	logger.Info("running review agent",
+		"system_prompt_bytes", len(prompts.ReviewSystemPrompt()),
+		"user_prompt_bytes", len(userPrompt),
+	)
+
+	raw, err := o.cfg.Runner.RunSync(ctx, prompts.ReviewSystemPrompt(), userPrompt)
+	if err != nil {
+		return fmt.Errorf("orchestrator: runner: %w", err)
+	}
+
+	if o.cfg.DebugLLM {
+		body := raw
+		if body == "" {
+			body = "(empty response)"
+		}
+		fmt.Fprintf(os.Stderr,
+			"\n=== mreview --debug-llm: raw LLM response (mr=%d, %d bytes) ===\n%s\n=== end --debug-llm ===\n",
+			mr.IID, len(raw), body,
+		)
+	}
+
+	resp, err := ParseReviewResponse(raw)
+	if err != nil {
+		return fmt.Errorf("orchestrator: parse: %w", err)
+	}
+
+	state.raw = raw
+	state.resp = &resp
+	return nil
 }
 
 // toPolicyFindings converts reviewer.Finding to policy.Finding.
