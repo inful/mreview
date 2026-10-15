@@ -30,7 +30,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/inful/mreview/internal/ci/artifact"
@@ -335,38 +334,6 @@ func (o *Orchestrator) Run(ctx context.Context, project any, iid int, action ...
 	// whether a prior summary exists), log completion,
 	// assemble the final Result.
 	return o.writeSummaryAndAssembleResult(ctx, state, logger, project, iid, result)
-}
-
-// applyPolicy runs the loaded policy against the agent's
-// findings. Nil-safe: nil policy → pass-through with the
-// agent's verdict as the final verdict.
-func (o *Orchestrator) applyPolicy(in policy.Input) policy.Result {
-	if o.cfg.Policy == nil {
-		// No policy: pass through with agent-assigned
-		// severity as the verdict.
-		res := policy.Result{}
-		for _, f := range in.Findings {
-			res.Findings = append(res.Findings, policy.EnforcedFinding{
-				File:     f.File,
-				Line:     f.Line,
-				Severity: f.Severity,
-				Category: f.Category,
-				Body:     f.Body,
-				Verdict:  f.Severity,
-				Reason:   "llm",
-			})
-			switch f.Severity {
-			case policy.SeverityError:
-				res.HasError = true
-			case policy.SeverityWarning:
-				res.HasWarning = true
-			case policy.SeverityInfo:
-				res.HasInfo = true
-			}
-		}
-		return res
-	}
-	return o.cfg.Policy.Enforce(in)
 }
 
 // reviewPrefetch is the bundle of inputs the first
@@ -1192,23 +1159,6 @@ func (o *Orchestrator) writeSummaryAndAssembleResult(
 	return result, nil
 }
 
-// toPolicyFindings converts reviewer.Finding to policy.Finding.
-// Lives here (not in the policy package) so the policy package
-// doesn't import this package.
-func toPolicyFindings(in []Finding) []policy.Finding {
-	out := make([]policy.Finding, len(in))
-	for i, f := range in {
-		out[i] = policy.Finding{
-			File:     f.File,
-			Line:     f.Line,
-			Severity: policy.Severity(f.Severity),
-			Category: f.Category,
-			Body:     f.Body,
-		}
-	}
-	return out
-}
-
 // ParseReviewResponse and the JSON-extraction helpers
 // (stripFences, extractFirstJSON) live in parse.go. The
 // parse layer keeps three fallback paths in order:
@@ -1219,197 +1169,6 @@ func toPolicyFindings(in []Finding) []policy.Finding {
 // local models (qwen2.5-coder:7b) emit inline reasoning
 // before the final JSON, and the canonical "no prose"
 // system prompt rule doesn't reliably suppress that.
-
-// changeFileSource wraps gitlab.ChangeFile to satisfy
-// diff.Source. The wrapper lives here (not in the gitlab
-// package) so ChangeFile stays field-shaped for JSON
-// unmarshalling. See internal/diff/chunk.go for the Source
-// interface.
-type changeFileSource struct{ cf *gitlab.ChangeFile }
-
-func (s changeFileSource) Diff() string    { return s.cf.Diff }
-func (s changeFileSource) OldPath() string { return s.cf.OldPath }
-func (s changeFileSource) NewPath() string { return s.cf.NewPath }
-func (s changeFileSource) IsNew() bool     { return s.cf.NewFile }
-func (s changeFileSource) IsDeleted() bool { return s.cf.DeletedFile }
-func (s changeFileSource) IsRenamed() bool { return s.cf.RenamedFile }
-func (s changeFileSource) Path() string    { return s.cf.Path() }
-
-// changeMetaFor looks up the change metadata for file in
-// changes. Returns zero-value when not found (defensive —
-// should not happen post-filter).
-func changeMetaFor(index map[string]gitlab.ChangeFile, file string) gitlab.ChangeFile {
-	if v, ok := index[file]; ok {
-		return v
-	}
-	return gitlab.ChangeFile{}
-}
-
-// pathIndex builds a path → ChangeFile map for quick lookups
-// during inline-comment construction.
-func pathIndex(changes []gitlab.ChangeFile) map[string]gitlab.ChangeFile {
-	out := make(map[string]gitlab.ChangeFile, len(changes))
-	for _, c := range changes {
-		out[c.Path()] = c
-	}
-	return out
-}
-
-// buildInlineComment constructs the InlineComment for one
-// finding. Same logic as the old internal/reviewer/post.go.
-func buildInlineComment(meta gitlab.ChangeFile, f Finding) gitlab.InlineComment {
-	cmt := gitlab.InlineComment{
-		File:       f.File,
-		Body:       f.Body,
-		Suggestion: f.Suggestion,
-	}
-
-	switch {
-	case meta.NewFile:
-		cmt.NewLine = f.Line
-	case meta.DeletedFile:
-		cmt.OldPath = meta.OldPath
-		cmt.OldLine = f.Line
-	default:
-		cmt.NewLine = f.Line
-		if meta.OldPath != "" && meta.OldPath != meta.NewPath {
-			cmt.OldPath = meta.OldPath
-		}
-	}
-	return cmt
-}
-
-// SummaryRow is one entry in the findings table. Carries
-// everything the renderer needs to draw a row for any of
-// the three categories (new / carried-over / resolved).
-//
-// The orchestrator builds SummaryRow values from the LLM's
-// response: new findings from resp.Findings, carried-over
-// and resolved rows from resp.PriorFindings joined with
-// the prior-finding data (file, line, body, GitLab
-// discussion/note IDs). The Status field drives both the
-// Status column's emoji and the row's display position.
-type SummaryRow struct {
-	File      string
-	Line      int
-	Severity  string // LLM-assigned for new; "(prior)" for carried-over / resolved
-	Category  string // LLM-assigned for new; "(prior)" for carried-over / resolved
-	Body      string
-	Status    FindingStatus
-	Rationale string // resolved / out_of_scope only; suffixed to body
-}
-
-// renderSummary is the human-readable verdict the orchestrator
-// posts (or edits in place) as a single MR-level note. Kept
-// here for now; a future PR may move it into internal/prompts
-// for templating parity with the system prompt.
-//
-// The Findings section is rendered as a Markdown table
-// (Status, Severity, File, Line, Category, Description) with
-// each row's status driving a leading emoji. The Status
-// column is the new piece: it tells the operator at a
-// glance which findings are new since the last run, which
-// were carried over (still valid in the new diff), and
-// which were resolved by the new changes. A table rather
-// than a bullet list (the older form) so each finding
-// keeps its own line in GitLab's rendering and multi-line
-// bodies stay readable via in-cell `<br>` separators.
-//
-// The whole table is wrapped in GitLab-Flavored Markdown's
-// <details> collapsible block, with the row count in the
-// <summary>. Default GitLab rendering collapses the body of
-// the comment to a single click-to-expand row, which keeps
-// the human-readable summary at top without a long table
-// pushing it off-screen on MRs with many findings. Reviewers
-// who want the table click the summary; the summary itself
-// is always visible.
-//
-// Body escaping: pipe characters in the body would otherwise
-// terminate the table row; backslash-escape them. Newlines
-// inside bodies become `<br>` so each sentence keeps its
-// own visual line inside the table cell.
-//
-// Dedup marker: when mr.SHA is non-empty, the body is
-// preceded by a hidden HTML comment carrying the commit SHA
-// and the inline-finding discussion IDs that this run
-// considers "live" (new + carried-over — resolved findings
-// are auto-collapsed and don't need to be tracked by the
-// next run). The next mreview run on this MR reads the
-// marker to (1) skip if the SHA matches, or (2) extract the
-// prior findings for the LLM to evaluate if the SHA
-// differs. The marker is invisible in GitLab's rendered
-// view. See marker.go (FormatMarkerLine / ParseMarkerLine)
-// for the wire format.
-func renderSummary(mr *gitlab.MergeRequest, summary string, rows []SummaryRow, findingIDs []string) string {
-	var b strings.Builder
-	if mr != nil && mr.SHA != "" {
-		b.WriteString(FormatMarkerLine(mr.SHA, findingIDs))
-		b.WriteString("\n")
-	}
-	b.WriteString("# mreview summary\n\n")
-	if summary != "" {
-		b.WriteString(summary)
-		b.WriteString("\n\n")
-	}
-	// Wrap the findings in <details> so the table collapses
-	// by default. The blank line between <summary> and the
-	// table is required — GitLab's markdown parser only
-	// recognises a markdown table when it follows an empty
-	// line, even inside an HTML block.
-	fmt.Fprintf(&b, "<details>\n<summary>Findings (%d)</summary>\n\n", len(rows))
-	if len(rows) == 0 {
-		b.WriteString("No issues found.\n")
-	} else {
-		b.WriteString("| Status | Severity | File | Line | Category | Description |\n")
-		b.WriteString("|--------|----------|------|-----:|----------|-------------|\n")
-		for _, r := range rows {
-			// Severity column: LLM-assigned severity with
-			// a leading emoji (🛑 error / ⚠️ warning /
-			// ℹ️ info) for new findings, "(prior)"
-			// placeholder for carried-over and resolved.
-			// The carried-over / resolved rows show the
-			// original finding body (from the GitLab
-			// note), not a re-rendered severity — the
-			// original severity is visible by clicking
-			// through to the (open or auto-resolved)
-			// discussion.
-			severity := r.Severity
-			severityPrefix := ""
-			if r.Status == StatusStillValid || r.Status == StatusResolved || r.Status == StatusOutOfScope {
-				severity = "(prior)"
-			} else {
-				severityPrefix = severityEmoji(r.Severity) + " "
-			}
-			category := r.Category
-			if r.Status == StatusStillValid || r.Status == StatusResolved || r.Status == StatusOutOfScope {
-				category = "(prior)"
-			}
-			body := strings.TrimSpace(r.Body)
-			// For resolved / out_of_scope, append the LLM's
-			// rationale so the operator can see WHY the
-			// prior finding was marked resolved (without
-			// clicking through to the now-collapsed thread).
-			if r.Rationale != "" && (r.Status == StatusResolved || r.Status == StatusOutOfScope) {
-				body = body + "<br><em>Resolved: " + strings.TrimSpace(r.Rationale) + "</em>"
-			}
-			// Markdown tables render newlines as a literal space
-			// inside a cell; <br> is the documented GitLab-Flavored
-			// Markdown escape for an in-cell line break.
-			body = strings.ReplaceAll(body, "\r\n", "<br>")
-			body = strings.ReplaceAll(body, "\n", "<br>")
-			// Pipe would terminate the row; backslash-escape.
-			body = strings.ReplaceAll(body, "|", `\|`)
-			fmt.Fprintf(&b, "| %s %s | %s%s | `%s` | %d | %s | %s |\n",
-				r.Status.Emoji(), r.Status.DisplayLabel(),
-				severityPrefix, severity, r.File, r.Line, category, body)
-		}
-	}
-	// Trailing blank line then </details> — same reason as
-	// the leading blank: GitLab's HTML/Markdown boundary
-	// rules want whitespace there.
-	b.WriteString("\n</details>\n")
-	return b.String()
-}
 
 // harnessRunner is the production Runner — wraps
 // harness's runtime.Runtime. Defined in a separate file so
