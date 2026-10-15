@@ -41,11 +41,14 @@ type fakeGitLabClient struct {
 	editSummaryCalls    []editSummaryCall
 	postDiscussionCalls []postDiscussionCall
 	resolveCalls        []string // discussion IDs
+	listCalls           int      // ListDiscussions invocations
 
 	// Failure injection (nil = no failure).
 	failPostSummary    error
 	failEditSummary    error
 	failPostDiscussion error
+	fetchError         error // returned by FetchMR when set
+	listError          error // returned by ListDiscussions when set
 }
 
 type postSummaryCall struct {
@@ -66,8 +69,14 @@ type postDiscussionCall struct {
 	body     gitlab.InlineComment
 }
 
-// FetchMR returns the canned MR.
+// FetchMR returns the canned MR. When fetchError is set
+// the call surfaces that error instead, so phase-level
+// tests can drive the failure path without touching the
+// rest of the orchestration.
 func (f *fakeGitLabClient) FetchMR(_ context.Context, _ any, _ int) (*gitlab.MergeRequest, error) {
+	if f.fetchError != nil {
+		return nil, f.fetchError
+	}
 	return f.mergeRequest, nil
 }
 
@@ -76,10 +85,19 @@ func (f *fakeGitLabClient) FetchChanges(_ context.Context, _ any, _ int) ([]gitl
 	return f.changes, nil
 }
 
-// ListDiscussions returns the canned discussion list.
+// ListDiscussions returns the canned discussion list and
+// increments listCalls so phase-level tests can assert
+// whether the phase consulted the discussion list at all.
+// When listError is set the call surfaces that error and
+// the list is returned as nil (mirroring the real client's
+// behaviour for transient failures).
 func (f *fakeGitLabClient) ListDiscussions(_ context.Context, _ any, _ int) ([]gitlab.Discussion, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.listCalls++
+	if f.listError != nil {
+		return nil, f.listError
+	}
 	out := make([]gitlab.Discussion, len(f.discussions))
 	copy(out, f.discussions)
 	return out, nil
