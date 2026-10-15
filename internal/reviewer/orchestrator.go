@@ -228,99 +228,33 @@ type PostedFinding struct {
 // way POST did, so the spam concern went away). The
 // `action` parameter is kept on the signature for future
 // event-aware behaviour and to preserve the public API.
+//
+// Run is a thin orchestrator: each numbered pipeline phase is
+// a private method on *Orchestrator that takes the
+// pipelineState and returns the next phase's input. New
+// phases slot in between the numbered markers below. See
+// fetchMRAndDedupPrefetch (phase 1), preflightWorkdir
+// (phase 2), and the rest as they land.
 func (o *Orchestrator) Run(ctx context.Context, project any, iid int, action ...string) (*Result, error) {
 	_ = action // intentionally ignored today; see comment above
 
 	logger := o.logger.With("run", "review", "project", project, "mr_iid", iid)
 
-	mr, err := o.cfg.GitLab.FetchMR(ctx, project, iid)
+	// Phase 1: fetch MR + commit-level dedup. Returns a
+	// pre-computed skip Result when the prior summary already
+	// covers this commit; otherwise the pre-fetched prior
+	// summary, prior findings, and discussion list.
+	skip, prep, err := o.fetchMRAndDedupPrefetch(ctx, logger, project, iid)
 	if err != nil {
-		return nil, fmt.Errorf("orchestrator: fetch MR: %w", err)
+		return nil, err
 	}
-	logger.Info("fetched MR", "title", mr.Title, "state", mr.State, "sha", mr.SHA)
-
-	// Dedup by commit: before any LLM work, look for a prior
-	// mreview summary on this MR. If we find one with the
-	// same commit SHA, this run is a no-op — the prior
-	// review already represents this exact commit, and
-	// re-running would burn tokens for no new information.
-	//
-	// If we find one with a DIFFERENT SHA, the source branch
-	// has new commits since the prior run. We extract the
-	// prior findings and pass them to the LLM as context;
-	// the LLM is asked to mirror them in its `prior_findings`
-	// response with a status (still_valid / resolved /
-	// out_of_scope), which the orchestrator uses to decide
-	// which prior discussions to keep open vs. auto-resolve.
-	// The summary is EDITED in place (not posted fresh) so
-	// the activity feed shows one mreview note per MR that
-	// evolves over time, not a pile of stale summaries.
-	//
-	// Skipped by --no-dedup (operator override: force a fresh
-	// run regardless, e.g. after a prompt change or when the
-	// prior review was wrong and a re-roll is desired).
-	//
-	// The `prior` variable is also reused below as the
-	// "summary to edit" target when a prior exists; we
-	// capture it here so the summary-edit path at the
-	// bottom of Run doesn't need a second ListDiscussions
-	// call.
-	//
-	// We fetch discussions ONCE up front and pass the list
-	// to both findPriorSummary (commit-level dedup) and
-	// later to findPriorFindingLocations (file:line dedup
-	// of new findings vs. prior) — three consumers, one
-	// network call.
-	var discs []gitlab.Discussion
-	var prior *PriorReview
-	var priorFindings []PriorFinding
-	if !o.cfg.NoDedup && mr.SHA != "" {
-		var derr error
-		discs, derr = o.cfg.GitLab.ListDiscussions(ctx, project, iid)
-		if derr != nil {
-			logger.Debug("dedup pre-check failed; proceeding with fresh review",
-				"err", derr.Error(),
-			)
-		} else {
-			prior = FindPriorMReviewSummary(discs)
-			logger.Debug("dedup: scanned existing discussions",
-				"project", project, "iid", iid, "discussions", len(discs),
-			)
-		}
-		if prior != nil {
-			if prior.Commit == mr.SHA {
-				logger.Info("review skipped: already reviewed this commit",
-					"commit", mr.SHA,
-					"prior_summary_id", prior.SummaryDiscussionID,
-					"prior_findings", len(prior.FindingDiscussionIDs),
-				)
-				return &Result{
-					MR:            mr,
-					SkippedReason: "already reviewed this commit",
-				}, nil
-			}
-			// Different commit → run a fresh review AND
-			// extract the prior findings so the LLM can
-			// judge which are still valid vs. resolved by
-			// the new changes. The prior summary will be
-			// edited in place (not posted fresh) at the
-			// bottom of Run; the prior findings will be
-			// auto-resolved per the LLM's verdict.
-			//
-			// We use the same `discs` list for both the
-			// prior-summary lookup and the prior-findings
-			// extraction, so the dedup pre-check above
-			// serves as a free prior-findings data fetch.
-			priorFindings = extractPriorFindings(prior, discs, o.cfg.BotUsername)
-			logger.Info("dedup: fresh review will run; prior findings extracted for LLM context",
-				"prior_commit", prior.Commit,
-				"new_commit", mr.SHA,
-				"prior_summary_id", prior.SummaryDiscussionID,
-				"prior_findings_total", len(prior.FindingDiscussionIDs),
-				"prior_findings_authored", len(priorFindings),
-			)
-		}
+	if skip != nil {
+		return skip, nil
 	}
+	mr := prep.mr
+	discs := prep.discs
+	prior := prep.prior
+	priorFindings := prep.priorFindings
 
 	// Branch sanity-check: if the workdir is checked out on a
 	// different branch than the MR's source branch, tokensave
@@ -767,6 +701,148 @@ func (o *Orchestrator) applyPolicy(in policy.Input) policy.Result {
 		return res
 	}
 	return o.cfg.Policy.Enforce(in)
+}
+
+// reviewPrefetch is the bundle of inputs the first
+// pipeline phase produces for every subsequent phase.
+// The struct is unexported because every field is
+// significant only inside the orchestrator pipeline:
+//
+//   - mr: the merge request the rest of the pipeline acts on.
+//   - discs: the discussions list the file:line dedup gate
+//     re-reads (phase 5) plus the prior-finding resolve path
+//     (phase 7) re-consults. Pre-fetched here so the pipeline
+//     issues at most one ListDiscussions call per Run.
+//   - prior: the prior summary marker, if any. The summary
+//     write (phase 9) branches on prior != nil to edit in
+//     place rather than post fresh.
+//   - priorFindings: the prior inline findings the LLM is
+//     asked to judge. Consumed by the prompt build (phase 4)
+//     and the decision-API agreement log (phase 6).
+type reviewPrefetch struct {
+	mr            *gitlab.MergeRequest
+	discs         []gitlab.Discussion
+	prior         *PriorReview
+	priorFindings []PriorFinding
+}
+
+// fetchMRAndDedupPrefetch is pipeline phase 1: fetch the MR
+// and, when applicable, the discussion list, then decide
+// whether to short-circuit on commit-level dedup.
+//
+// Returns:
+//
+//   - (skip, nil, nil) when the prior mreview summary on this
+//     MR already covers the current commit. The pipeline
+//     returns skip to the caller without running the LLM.
+//   - (nil, prep, nil) for the normal case. prep carries the
+//     inputs every downstream phase needs.
+//   - (nil, nil, err) on a hard GitLab failure (FetchMR
+//     error). A soft ListDiscussions failure is NOT an error:
+//     the pre-fetch logs at debug level and the pipeline
+//     proceeds with prior == nil (fresh review, same as
+//     --no-dedup).
+//
+// The pre-fetched prior summary is also reused later as the
+// "summary to edit in place" target when the prior's commit
+// differs from the current MR HEAD; capturing it here means
+// the bottom of Run doesn't need a second ListDiscussions
+// call. Likewise the discussion list is reused for the
+// file:line dedup gate (phase 5) — three consumers, one
+// network round-trip.
+//
+// Skipped by --no-dedup (operator override: force a fresh
+// run regardless, e.g. after a prompt change or when the
+// prior review was wrong and a re-roll is desired). Also
+// skipped when mr.SHA is empty: without an SHA we can't
+// match a prior marker, and posting fresh against an MR
+// with no head commit is a CI misconfiguration that should
+// surface downstream, not here.
+func (o *Orchestrator) fetchMRAndDedupPrefetch(
+	ctx context.Context,
+	logger *slog.Logger,
+	project any,
+	iid int,
+) (skip *Result, prep *reviewPrefetch, err error) {
+	mr, err := o.cfg.GitLab.FetchMR(ctx, project, iid)
+	if err != nil {
+		return nil, nil, fmt.Errorf("orchestrator: fetch MR: %w", err)
+	}
+	logger.Info("fetched MR", "title", mr.Title, "state", mr.State, "sha", mr.SHA)
+
+	// Commit-level dedup: before any LLM work, look for a
+	// prior mreview summary on this MR. If we find one with
+	// the same commit SHA, this run is a no-op — the prior
+	// review already represents this exact commit, and
+	// re-running would burn tokens for no new information.
+	//
+	// If we find one with a DIFFERENT SHA, the source branch
+	// has new commits since the prior run. We extract the
+	// prior findings and pass them to the LLM as context;
+	// the LLM is asked to mirror them in its `prior_findings`
+	// response with a status (still_valid / resolved /
+	// out_of_scope), which the orchestrator uses to decide
+	// which prior discussions to keep open vs. auto-resolve.
+	// The summary is EDITED in place (not posted fresh) so
+	// the activity feed shows one mreview note per MR that
+	// evolves over time, not a pile of stale summaries.
+	var discs []gitlab.Discussion
+	var prior *PriorReview
+	var priorFindings []PriorFinding
+	if !o.cfg.NoDedup && mr.SHA != "" {
+		var derr error
+		discs, derr = o.cfg.GitLab.ListDiscussions(ctx, project, iid)
+		if derr != nil {
+			logger.Debug("dedup pre-check failed; proceeding with fresh review",
+				"err", derr.Error(),
+			)
+		} else {
+			prior = FindPriorMReviewSummary(discs)
+			logger.Debug("dedup: scanned existing discussions",
+				"project", project, "iid", iid, "discussions", len(discs),
+			)
+		}
+		if prior != nil {
+			if prior.Commit == mr.SHA {
+				logger.Info("review skipped: already reviewed this commit",
+					"commit", mr.SHA,
+					"prior_summary_id", prior.SummaryDiscussionID,
+					"prior_findings", len(prior.FindingDiscussionIDs),
+				)
+				return &Result{
+					MR:            mr,
+					SkippedReason: "already reviewed this commit",
+				}, nil, nil
+			}
+			// Different commit → run a fresh review AND
+			// extract the prior findings so the LLM can
+			// judge which are still valid vs. resolved by
+			// the new changes. The prior summary will be
+			// edited in place (not posted fresh) at the
+			// bottom of Run; the prior findings will be
+			// auto-resolved per the LLM's verdict.
+			//
+			// We use the same `discs` list for both the
+			// prior-summary lookup and the prior-findings
+			// extraction, so the dedup pre-check above
+			// serves as a free prior-findings data fetch.
+			priorFindings = extractPriorFindings(prior, discs, o.cfg.BotUsername)
+			logger.Info("dedup: fresh review will run; prior findings extracted for LLM context",
+				"prior_commit", prior.Commit,
+				"new_commit", mr.SHA,
+				"prior_summary_id", prior.SummaryDiscussionID,
+				"prior_findings_total", len(prior.FindingDiscussionIDs),
+				"prior_findings_authored", len(priorFindings),
+			)
+		}
+	}
+
+	return nil, &reviewPrefetch{
+		mr:            mr,
+		discs:         discs,
+		prior:         prior,
+		priorFindings: priorFindings,
+	}, nil
 }
 
 // toPolicyFindings converts reviewer.Finding to policy.Finding.
