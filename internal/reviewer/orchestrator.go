@@ -256,87 +256,13 @@ func (o *Orchestrator) Run(ctx context.Context, project any, iid int, action ...
 	prior := prep.prior
 	priorFindings := prep.priorFindings
 
-	// Branch sanity-check: if the workdir is checked out on a
-	// different branch than the MR's source branch, tokensave
-	// will index (and serve) the wrong tree. The agent's
-	// tokensave_context / tokensave_search / tokensave_read
-	// calls will then return data from a different revision
-	// than the diff it's reviewing — the agent can't reconcile,
-	// retries, and burns the 8192-token output budget. This
-	// mismatch is easy to hit in local dev where the operator
-	// forgets to checkout the MR's source branch; in CI, the
-	// central pipeline checks out the MR branch before
-	// invoking mreview, so the mismatch is rare but possible
-	// (e.g. when reused workdirs from earlier runs survive).
-	//
-	// The check shells out to `git`. The debug Docker image
-	// (cmd/mreview/Dockerfile.debug) bundles git at
-	// /usr/local/bin/git — the example GitLab CI template
-	// (examples/gitlab-ci.yml) uses :latest-debug, so this
-	// WARN fires for real in CI. The production image
-	// (:latest) does NOT bundle git and degrades silently
-	// to a debug log via the ErrNoGit path below; local dev
-	// (where git is on PATH) always gets the loud WARN.
-	//
-	// We intentionally DO NOT auto-checkout. Run-time git
-	// mutation from a code-review CLI is surprising, can
-	// destroy uncommitted work, and would force the operator
-	// to trust our run-script hygiene. The fix is one shell
-	// line for the operator.
-	if o.cfg.WorkDir != "" && mr.SourceBranch != "" {
-		wcur, werr := git.CurrentBranch(o.cfg.WorkDir)
-		switch {
-		case errors.Is(werr, git.ErrNoGit):
-			logger.Debug("skipping branch check: git not on PATH (production :latest image, or a non-debug local dev)")
-		case errors.Is(werr, git.ErrNotARepo):
-			logger.Debug("skipping branch check: workdir is not a git repository",
-				"workdir", o.cfg.WorkDir,
-			)
-		case werr != nil:
-			logger.Debug("branch check failed",
-				"workdir", o.cfg.WorkDir,
-				"err", werr.Error(),
-			)
-		case wcur == "":
-			// Detached HEAD or uncommitted state — not a
-			// "branch mismatch"; leave the operator alone.
-			logger.Debug("workdir has no current branch (detached HEAD?)",
-				"workdir", o.cfg.WorkDir,
-			)
-		case wcur != mr.SourceBranch:
-			logger.Warn("workdir branch does not match MR source branch — tokensave will index and serve the wrong tree",
-				"workdir", o.cfg.WorkDir,
-				"workdir_branch", wcur,
-				"mr_source_branch", mr.SourceBranch,
-				"reason", "tokensave serve defaults to the workdir's checked-out branch; running the review against the wrong tree makes the agent's tokensave_* calls return data from a different revision than the diff",
-				"remediation", fmt.Sprintf("git -C %s checkout %s", o.cfg.WorkDir, mr.SourceBranch),
-			)
-		}
-
-		// Pre-track the MR's source branch in tokensave.
-		// Without this, every tokensave tool call appends
-		// "WARNING: branch 'X' is not tracked — serving from
-		// 'Y'" to its response, which is ~150 chars of
-		// pure noise per call. Across a 6-call review
-		// that's ~900 tokens eaten out of every per-call
-		// output budget. tokensave's `branch add` is
-		// idempotent (re-tracking is a no-op incremental
-		// sync), so doing this on every run is cheap.
-		// Failure modes degrade gracefully to a debug log
-		// (see internal/git for the sentinel errors).
-		if terr := git.EnsureBranchTracked(o.cfg.WorkDir, mr.SourceBranch); terr != nil {
-			switch {
-			case errors.Is(terr, git.ErrNoTokensave):
-				logger.Debug("tokensave branch pre-track skipped: tokensave not on PATH")
-			default:
-				logger.Debug("tokensave branch pre-track failed",
-					"workdir", o.cfg.WorkDir,
-					"branch", mr.SourceBranch,
-					"err", terr.Error(),
-				)
-			}
-		}
-	}
+	// Phase 2: workdir preflight. Branch sanity check +
+	// tokensave branch pre-track. Both are side-effect-only
+	// operations (log lines + a git CLI invocation) — they
+	// never mutate the pipeline's input state, so no error
+	// return value. Skipped when WorkDir is empty or the MR
+	// has no source branch.
+	o.preflightWorkdir(logger, mr)
 
 	changes, err := o.cfg.GitLab.FetchChanges(ctx, project, iid)
 	if err != nil {
@@ -843,6 +769,88 @@ func (o *Orchestrator) fetchMRAndDedupPrefetch(
 		prior:         prior,
 		priorFindings: priorFindings,
 	}, nil
+}
+
+// preflightWorkdir is pipeline phase 2: branch sanity check
+// + tokensave branch pre-track. Pure side-effect (log lines
+// + a best-effort git CLI invocation), so no return value.
+//
+// Two things happen, in order:
+//
+//  1. Compare the workdir's checked-out branch against the
+//     MR's source branch. When they differ, log a WARN with
+//     the remediation — the agent's tokensave_* calls will
+//     serve the workdir's tree, not the MR's, and the agent
+//     will burn its context budget trying to reconcile.
+//
+//  2. Run `tokensave branch add <branch>` against the
+//     workdir, idempotent, so the agent's first tokensave_*
+//     call doesn't append ~150 chars of "branch X is not
+//     tracked" to every response. Across a 6-call review
+//     that's ~900 tokens of pure headers.
+//
+// Both steps are wrapped in `WorkDir != "" && mr.SourceBranch
+// != ""`. When the operator didn't set WorkDir or the MR has
+// no source branch there's nothing to check; skip silently.
+//
+// Failure modes degrade to debug logs — neither check
+// blocks the pipeline (see internal/git for the sentinel
+// errors: ErrNoGit / ErrNotARepo / errBranchUnknown for the
+// branch lookup, ErrNoTokensave for the pre-track). The
+// block-CLI philosophy here is the same as phase 1: a
+// review CLI never auto-mutates the operator's working tree,
+// even when the operator clearly got it wrong.
+func (o *Orchestrator) preflightWorkdir(logger *slog.Logger, mr *gitlab.MergeRequest) {
+	if o.cfg.WorkDir == "" || mr.SourceBranch == "" {
+		return
+	}
+
+	wcur, werr := git.CurrentBranch(o.cfg.WorkDir)
+	switch {
+	case errors.Is(werr, git.ErrNoGit):
+		logger.Debug("skipping branch check: git not on PATH (production :latest image, or a non-debug local dev)")
+	case errors.Is(werr, git.ErrNotARepo):
+		logger.Debug("skipping branch check: workdir is not a git repository",
+			"workdir", o.cfg.WorkDir,
+		)
+	case werr != nil:
+		logger.Debug("branch check failed",
+			"workdir", o.cfg.WorkDir,
+			"err", werr.Error(),
+		)
+	case wcur == "":
+		// Detached HEAD or uncommitted state — not a
+		// "branch mismatch"; leave the operator alone.
+		logger.Debug("workdir has no current branch (detached HEAD?)",
+			"workdir", o.cfg.WorkDir,
+		)
+	case wcur != mr.SourceBranch:
+		logger.Warn("workdir branch does not match MR source branch — tokensave will index and serve the wrong tree",
+			"workdir", o.cfg.WorkDir,
+			"workdir_branch", wcur,
+			"mr_source_branch", mr.SourceBranch,
+			"reason", "tokensave serve defaults to the workdir's checked-out branch; running the review against the wrong tree makes the agent's tokensave_* calls return data from a different revision than the diff",
+			"remediation", fmt.Sprintf("git -C %s checkout %s", o.cfg.WorkDir, mr.SourceBranch),
+		)
+	}
+
+	// Pre-track the MR's source branch in tokensave.
+	// tokensave's `branch add` is idempotent, so re-tracking
+	// on every run is cheap. Failure modes degrade gracefully
+	// to a debug log (see internal/git for the sentinel
+	// errors).
+	if terr := git.EnsureBranchTracked(o.cfg.WorkDir, mr.SourceBranch); terr != nil {
+		switch {
+		case errors.Is(terr, git.ErrNoTokensave):
+			logger.Debug("tokensave branch pre-track skipped: tokensave not on PATH")
+		default:
+			logger.Debug("tokensave branch pre-track failed",
+				"workdir", o.cfg.WorkDir,
+				"branch", mr.SourceBranch,
+				"err", terr.Error(),
+			)
+		}
+	}
 }
 
 // toPolicyFindings converts reviewer.Finding to policy.Finding.
