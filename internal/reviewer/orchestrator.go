@@ -279,49 +279,21 @@ func (o *Orchestrator) Run(ctx context.Context, project any, iid int, action ...
 		return nil, err
 	}
 
-	// Apply policy.
-	policyInput := policy.Input{
-		Findings: toPolicyFindings(state.resp.Findings),
+	// Phase 5: apply policy + file:line dedup. The phase
+	// produces the coupled reviewDecisions struct that
+	// every downstream phase reads from. See
+	// applyPolicyAndDedup for the rationale.
+	state.decisions, err = o.applyPolicyAndDedup(ctx, state, logger, project, iid)
+	if err != nil {
+		return nil, err
 	}
-	policyRes := o.applyPolicy(policyInput)
-	logger.Info("policy applied",
-		"findings", len(policyRes.Findings),
-		"synthetics", len(policyRes.Synthetics),
-		"has_error", policyRes.HasError,
-	)
-
-	// Dedupe against existing discussions. The dedup gate is
-	// file:line against UNRESOLVED prior findings — see the
-	// comment on file_line_dedup.go for the rationale. A
-	// prior finding that the operator already resolved (or
-	// that an earlier mreview run marked obsolete) is NOT in
-	// the set; we want the LLM to be free to surface a new
-	// finding at the same location if one really exists.
-	//
-	// If we already fetched `state.discs` above (for the
-	// commit-level dedup), reuse that list. Otherwise
-	// (NoDedup set, or the prior-fetch failed) make the
-	// call now. Either way, the same `state.discs` list is
-	// also used later to resolve the prior findings the LLM
-	// marks resolved / out_of_scope.
-	if state.discs == nil {
-		var derr error
-		state.discs, derr = o.cfg.GitLab.ListDiscussions(ctx, project, iid)
-		if derr != nil {
-			logger.Warn("dedupe fetch failed; proceeding without dedupe", "err", derr.Error())
-			state.discs = nil
-		}
-	}
-	priorLocs := findPriorFindingLocations(state.discs, o.cfg.BotUsername)
-	logger.Info("dedupe set built (file:line, unresolved prior)",
-		"size", priorLocs.Size(),
-	)
-	toPost := dedupFindingsByFileLine(policyRes.Findings, priorLocs, logger)
+	toPost := state.decisions.toPost
+	policyRes := state.decisions.policyRes
 
 	result := &Result{
 		MR:          state.mr,
 		Findings:    make([]PostedFinding, 0, len(toPost)),
-		DedupeSize:  priorLocs.Size(),
+		DedupeSize:  state.decisions.priorLocs.Size(),
 		PolicyError: policyRes.HasError,
 		PolicyWarn:  policyRes.HasWarning,
 	}
@@ -983,6 +955,90 @@ func (o *Orchestrator) invokeAgent(
 	state.raw = raw
 	state.resp = &resp
 	return nil
+}
+
+// applyPolicyAndDedup is pipeline phase 5: turn the LLM's
+// raw findings into the post-dedup, post-policy list the
+// orchestrator actually posts to GitLab.
+//
+// Two coupled operations happen here:
+//
+//   - Policy application: rewrite severity / add synthetic
+//     rules per the operator's policy.yaml. Pure function
+//     (o.cfg.Policy may be nil → pass-through with the
+//     LLM's verdict as the verdict).
+//   - File:line dedup against UNRESOLVED prior findings.
+//     The prior discussion list was prefetched in phase 1
+//     (so commit-level dedup could scan it); if phase 1
+//     didn't fetch (--no-dedup, or soft-fail), the lazy
+//     fetch here reuses state.discs so the rest of the
+//     pipeline still gets a single discussions list.
+//
+// Outputs land on state.decisions (one bundle) because
+// every consumer of policyRes / priorLocs / toPost wants
+// the same triad:
+//
+//   - policyRes feeds Result.PolicyError / .PolicyWarn and
+//     the policy-error exit-code branch.
+//   - priorLocs is the file:line set the dedup built; its
+//     size populates Result.DedupeSize.
+//   - toPost is the final list the post-findings phase
+//     walks.
+//
+// The dedup post-condition: toPost is a strict subset of
+// the LLM's findings (less the dropped file:line
+// collisions). The phase never POSTS anything itself —
+// it's pure analysis; writes happen in phase 8.
+func (o *Orchestrator) applyPolicyAndDedup(
+	ctx context.Context,
+	state *runState,
+	logger *slog.Logger,
+	project any,
+	iid int,
+) (*reviewDecisions, error) {
+	policyInput := policy.Input{
+		Findings: toPolicyFindings(state.resp.Findings),
+	}
+	policyRes := o.applyPolicy(policyInput)
+	logger.Info("policy applied",
+		"findings", len(policyRes.Findings),
+		"synthetics", len(policyRes.Synthetics),
+		"has_error", policyRes.HasError,
+	)
+
+	// Dedupe against existing discussions. The dedup gate is
+	// file:line against UNRESOLVED prior findings — see the
+	// comment on file_line_dedup.go for the rationale. A
+	// prior finding that the operator already resolved (or
+	// that an earlier mreview run marked obsolete) is NOT in
+	// the set; we want the LLM to be free to surface a new
+	// finding at the same location if one really exists.
+	//
+	// If we already fetched `state.discs` above (for the
+	// commit-level dedup), reuse that list. Otherwise
+	// (NoDedup set, or the prior-fetch failed) make the
+	// call now. Either way, the same `state.discs` list is
+	// also used later to resolve the prior findings the LLM
+	// marks resolved / out_of_scope.
+	if state.discs == nil {
+		var derr error
+		state.discs, derr = o.cfg.GitLab.ListDiscussions(ctx, project, iid)
+		if derr != nil {
+			logger.Warn("dedupe fetch failed; proceeding without dedupe", "err", derr.Error())
+			state.discs = nil
+		}
+	}
+	priorLocs := findPriorFindingLocations(state.discs, o.cfg.BotUsername)
+	logger.Info("dedupe set built (file:line, unresolved prior)",
+		"size", priorLocs.Size(),
+	)
+	toPost := dedupFindingsByFileLine(policyRes.Findings, priorLocs, logger)
+
+	return &reviewDecisions{
+		policyRes: policyRes,
+		priorLocs: priorLocs,
+		toPost:    toPost,
+	}, nil
 }
 
 // toPolicyFindings converts reviewer.Finding to policy.Finding.
