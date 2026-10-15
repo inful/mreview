@@ -306,35 +306,16 @@ func (o *Orchestrator) Run(ctx context.Context, project any, iid int, action ...
 	// phase 9 (summary rows) can use it.
 	state.priorActions = o.classifyPriorsAndLogAgreement(ctx, state, logger)
 
-	// Auto-resolve the prior findings the LLM marked
-	// resolved or out_of_scope. Best-effort: a 404 (the
-	// discussion was already deleted out-of-band) or any
-	// other error logs at warn and moves on; the rest of
-	// the review still posts. Done BEFORE the summary
-	// post/edit so the resolve threads collapse in the UI
-	// by the time the new summary lands.
-	if !o.cfg.DryRun {
-		for _, pf := range state.priorActions.resolve {
-			// ResolveDiscussion takes a string project,
-			// not the any-typed project the rest of the
-			// orchestrator uses. Convert here so the
-			// GitLab API can resolve a discussion
-			// regardless of whether the caller passed
-			// a project slug or a numeric ID.
-			projStr, ok := project.(string)
-			if !ok {
-				logger.Warn("prior-finding resolve skipped: project must be a string slug, got %T", project)
-				continue
-			}
-			if err := o.cfg.GitLab.ResolveDiscussion(ctx, projStr, iid, pf.DiscussionID); err != nil {
-				logger.Warn("prior-finding resolve failed",
-					"discussion_id", pf.DiscussionID,
-					"file", pf.File, "line", pf.Line,
-					"err", err.Error(),
-				)
-			}
-		}
-	}
+	// Phase 7: best-effort auto-resolve the prior findings
+	// the LLM marked resolved or out_of_scope. Side-effect
+	// only — no state changes, no error return. Done
+	// BEFORE the summary post/edit so the resolve threads
+	// collapse in the UI by the time the new summary
+	// lands. Phase 6's priorActions.resolve slice is the
+	// input; phase 9 (writeSummaryAndAssembleResult) reads
+	// the same slice's statuses + rationale for the
+	// summary table.
+	o.resolvePriorFindings(ctx, state, logger, project, iid)
 
 	// Build the unified rows for the summary table:
 	//   1. New findings (post this run)
@@ -1074,6 +1055,56 @@ func (o *Orchestrator) classifyPriorsAndLogAgreement(
 	}
 
 	return actions
+}
+
+// resolvePriorFindings is pipeline phase 7: best-effort
+// auto-resolve of the prior findings the LLM marked
+// resolved or out_of_scope. Walks state.priorActions.resolve
+// (produced by phase 6) and calls GitLab.ResolveDiscussion
+// on each.
+//
+// Two design choices:
+//
+//   - Best-effort by design: a 404 (the discussion was
+//     already deleted out-of-band) or any other error
+//     logs at warn and moves on. The rest of the review
+//     still posts. Auto-resolving is an optimisation, not
+//     a correctness gate.
+//   - Done BEFORE the summary post/edit so the resolve
+//     threads collapse in the UI by the time the new
+//     summary lands.
+//
+// Side-effect only — no state changes, no error return.
+// ResolveDiscussion takes a string project identifier,
+// not the any-typed `project` Run received; the
+// string-slug fallback below silently skips when the
+// caller passed a numeric project ID. The skip is logged
+// at warn so an operator running with --repo-id sees
+// the diagnostic.
+func (o *Orchestrator) resolvePriorFindings(
+	ctx context.Context,
+	state *runState,
+	logger *slog.Logger,
+	project any,
+	iid int,
+) {
+	if o.cfg.DryRun {
+		return
+	}
+	for _, pf := range state.priorActions.resolve {
+		projStr, ok := project.(string)
+		if !ok {
+			logger.Warn("prior-finding resolve skipped: project must be a string slug, got %T", project)
+			continue
+		}
+		if err := o.cfg.GitLab.ResolveDiscussion(ctx, projStr, iid, pf.DiscussionID); err != nil {
+			logger.Warn("prior-finding resolve failed",
+				"discussion_id", pf.DiscussionID,
+				"file", pf.File, "line", pf.Line,
+				"err", err.Error(),
+			)
+		}
+	}
 }
 
 // toPolicyFindings converts reviewer.Finding to policy.Finding.
