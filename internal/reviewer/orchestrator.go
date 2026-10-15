@@ -298,50 +298,13 @@ func (o *Orchestrator) Run(ctx context.Context, project any, iid int, action ...
 		PolicyWarn:  policyRes.HasWarning,
 	}
 
-	// Process the LLM's `prior_findings` response: classify
-	// each prior finding as keep (still_valid), resolve
-	// (resolved), or resolve+out-of-scope (out_of_scope).
-	// Anything the LLM didn't mention is treated as
-	// still_valid (the safe default — the LLM's silence
-	// shouldn't trigger an auto-resolve the operator didn't
-	// ask for).
-	priorActions := classifyPriorFindings(state.resp.PriorFindings, state.priorFindings, logger)
-
-	// Decision-API agreement log. When Config.Decision is
-	// set, call it for each prior finding and log the
-	// verdict at debug level. The LLM verdict is still
-	// canonical — this is observability for the spike
-	// agreement study, not a behaviour change. The follow-up
-	// will: (a) collect these logs into agreement stats, (b)
-	// when agreement is high, default-enable the override
-	// path, (c) add a confidence threshold below which we
-	// fall back to the LLM verdict. Today: log only.
-	if o.cfg.Decision != nil {
-		for _, pf := range state.priorFindings {
-			ctxCall, cancel := context.WithTimeout(ctx, 10*time.Second)
-			dec, derr := o.cfg.Decision.ClassifyPrior(ctxCall, decision.PriorInput{
-				File:      pf.File,
-				Line:      pf.Line,
-				PriorBody: pf.Body,
-			})
-			cancel()
-			if derr != nil {
-				logger.Debug("decision API classify failed; using LLM verdict",
-					"file", pf.File,
-					"line", pf.Line,
-					"err", derr.Error(),
-				)
-				continue
-			}
-			logger.Debug("decision API verdict",
-				"file", pf.File,
-				"line", pf.Line,
-				"decision_status", string(dec.Status),
-				"decision_confidence", dec.Confidence,
-				"decision_probs", fmt.Sprintf("%v", dec.Probs),
-			)
-		}
-	}
+	// Phase 6: classify the LLM's prior-findings verdict
+	// into the state.priorActions bundle, and (when configured)
+	// log the decision-API agreement per prior finding.
+	// Side-effect only on the logger (no GitLab writes
+	// here); returns state.priorActions so phase 7 (resolve) and
+	// phase 9 (summary rows) can use it.
+	state.priorActions = o.classifyPriorsAndLogAgreement(ctx, state, logger)
 
 	// Auto-resolve the prior findings the LLM marked
 	// resolved or out_of_scope. Best-effort: a 404 (the
@@ -351,7 +314,7 @@ func (o *Orchestrator) Run(ctx context.Context, project any, iid int, action ...
 	// post/edit so the resolve threads collapse in the UI
 	// by the time the new summary lands.
 	if !o.cfg.DryRun {
-		for _, pf := range priorActions.resolve {
+		for _, pf := range state.priorActions.resolve {
 			// ResolveDiscussion takes a string project,
 			// not the any-typed project the rest of the
 			// orchestrator uses. Convert here so the
@@ -381,15 +344,15 @@ func (o *Orchestrator) Run(ctx context.Context, project any, iid int, action ...
 	// Display order: new first, then carried-over, then
 	// resolved. Within each group, sort by file:line for
 	// stable rendering across runs.
-	resolvedEntries := make([]priorResolvedEntry, len(priorActions.resolve))
-	for i, pf := range priorActions.resolve {
+	resolvedEntries := make([]priorResolvedEntry, len(state.priorActions.resolve))
+	for i, pf := range state.priorActions.resolve {
 		resolvedEntries[i] = priorResolvedEntry{
 			Finding:   pf,
-			Status:    priorActions.resolveStatuses[i],
-			Rationale: priorActions.resolveRationale[i],
+			Status:    state.priorActions.resolveStatuses[i],
+			Rationale: state.priorActions.resolveRationale[i],
 		}
 	}
-	rows := buildSummaryRows(toPost, priorActions.carryOver, resolvedEntries)
+	rows := buildSummaryRows(toPost, state.priorActions.carryOver, resolvedEntries)
 
 	// Order: post inline findings FIRST (so we have the
 	// new discussion IDs), then write the summary ONCE
@@ -446,7 +409,7 @@ func (o *Orchestrator) Run(ctx context.Context, project any, iid int, action ...
 	// carried-over IDs (the resolved IDs are
 	// auto-collapsed, so the next run's prior-set
 	// shouldn't see them as still-open).
-	markerFindingIDs := append(priorActions.carryOverIDs, postedFindingIDs...)
+	markerFindingIDs := append(state.priorActions.carryOverIDs, postedFindingIDs...)
 
 	// Write the summary: edit-in-place when a prior
 	// exists, post-fresh otherwise. One round-trip in
@@ -492,8 +455,8 @@ func (o *Orchestrator) Run(ctx context.Context, project any, iid int, action ...
 
 	logger.Info("review complete",
 		"new_findings_posted", len(postedFindingIDs),
-		"prior_findings_carried_over", len(priorActions.carryOver),
-		"prior_findings_resolved", len(priorActions.resolve),
+		"prior_findings_carried_over", len(state.priorActions.carryOver),
+		"prior_findings_resolved", len(state.priorActions.resolve),
 	)
 
 	return result, nil
@@ -570,7 +533,7 @@ type reviewPrefetch struct {
 //     a future phase can reach the unparsed response; today
 //     only resp is read downstream.
 //   - decisions: phase 5 outputs.
-//   - priorActions: phase 6 outputs.
+//   - state.priorActions: phase 6 outputs.
 //   - postedFindingIDs, postedFindings: phase 8 outputs.
 //   - summaryNote: phase 9 output.
 type runState struct {
@@ -1039,6 +1002,78 @@ func (o *Orchestrator) applyPolicyAndDedup(
 		priorLocs: priorLocs,
 		toPost:    toPost,
 	}, nil
+}
+
+// classifyPriorsAndLogAgreement is pipeline phase 6:
+//
+//  1. Group the LLM's prior_findings verdict into the
+//     priorActions bundle (carryOver vs. resolve buckets),
+//     joined back to the reviewer.PriorFinding by
+//     (file, line) so the GitLab IDs survive.
+//  2. When Config.Decision is non-nil, call the decision
+//     adapter once per prior finding and log the verdict
+//     at debug level. Observability-only for the spike
+//     agreement study — the LLM verdict is still canonical
+//     for the actual resolve/keep behavior.
+//
+// Pure local mutation: writes to logger and to the
+// returned priorActions. No GitLab writes happen here;
+// phase 7 (resolvePriorFindings) reads the resolve slice
+// from the returned bundle to drive the actual API calls.
+//
+// The default (LLM-only) path returns priorActions with
+// the LLM verdict and skips the agreement loop entirely.
+func (o *Orchestrator) classifyPriorsAndLogAgreement(
+	ctx context.Context,
+	state *runState,
+	logger *slog.Logger,
+) priorActions {
+	// Process the LLM's `prior_findings` response: classify
+	// each prior finding as keep (still_valid), resolve
+	// (resolved), or resolve+out-of-scope (out_of_scope).
+	// Anything the LLM didn't mention is treated as
+	// still_valid (the safe default — the LLM's silence
+	// shouldn't trigger an auto-resolve the operator didn't
+	// ask for).
+	actions := classifyPriorFindings(state.resp.PriorFindings, state.priorFindings, logger)
+
+	// Decision-API agreement log. When Config.Decision is
+	// set, call it for each prior finding and log the
+	// verdict at debug level. The LLM verdict is still
+	// canonical — this is observability for the spike
+	// agreement study, not a behaviour change. The follow-up
+	// will: (a) collect these logs into agreement stats, (b)
+	// when agreement is high, default-enable the override
+	// path, (c) add a confidence threshold below which we
+	// fall back to the LLM verdict. Today: log only.
+	if o.cfg.Decision != nil {
+		for _, pf := range state.priorFindings {
+			ctxCall, cancel := context.WithTimeout(ctx, 10*time.Second)
+			dec, derr := o.cfg.Decision.ClassifyPrior(ctxCall, decision.PriorInput{
+				File:      pf.File,
+				Line:      pf.Line,
+				PriorBody: pf.Body,
+			})
+			cancel()
+			if derr != nil {
+				logger.Debug("decision API classify failed; using LLM verdict",
+					"file", pf.File,
+					"line", pf.Line,
+					"err", derr.Error(),
+				)
+				continue
+			}
+			logger.Debug("decision API verdict",
+				"file", pf.File,
+				"line", pf.Line,
+				"decision_status", string(dec.Status),
+				"decision_confidence", dec.Confidence,
+				"decision_probs", fmt.Sprintf("%v", dec.Probs),
+			)
+		}
+	}
+
+	return actions
 }
 
 // toPolicyFindings converts reviewer.Finding to policy.Finding.
