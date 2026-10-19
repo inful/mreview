@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 
@@ -13,7 +14,14 @@ import (
 
 // fakeFetcher is a SkillFetcher implementation for tests.
 // Records call counts and serves canned responses.
+//
+// The fetch counter is mutex-protected because the production
+// loader fetches skill bodies in parallel (see
+// fetchRemoteLocked); without the mutex, the loader's 8 worker
+// goroutines race on the increment when -race is on.
 type fakeFetcher struct {
+	mu sync.Mutex
+
 	listResp []gitlab.TreeNode
 	listErr  error
 	files    map[string][]byte
@@ -32,6 +40,8 @@ type fakeFetcher struct {
 }
 
 func (f *fakeFetcher) ListRepositoryTree(_ context.Context, project any, path, ref string) ([]gitlab.TreeNode, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.listCalls++
 	if s, ok := project.(string); ok {
 		f.lastListProject = s
@@ -44,6 +54,8 @@ func (f *fakeFetcher) ListRepositoryTree(_ context.Context, project any, path, r
 }
 
 func (f *fakeFetcher) GetRepositoryFileRaw(_ context.Context, project any, p, ref string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.fetchCalls++
 	if s, ok := project.(string); ok {
 		f.lastFetchProject = s
