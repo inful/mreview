@@ -17,6 +17,12 @@
 // (closes issue #12 inline).
 package diff
 
+import (
+	"errors"
+	"strconv"
+	"strings"
+)
+
 // Source is the minimal interface the chunker needs from a
 // changed file. GitLab's ChangeFile, the harness's file tools,
 // and test fixtures all satisfy this implicitly.
@@ -70,8 +76,8 @@ type OversizedError struct {
 
 func (e *OversizedError) Error() string {
 	return "diff: file " + e.File + " is " +
-		itoa(e.Size) + " bytes, exceeds maxBytes " +
-		itoa(e.MaxBytes) +
+		strconv.Itoa(e.Size) + " bytes, exceeds maxBytes " +
+		strconv.Itoa(e.MaxBytes) +
 		" even after hunk-level splitting; split the MR manually or raise the per-file budget"
 }
 
@@ -90,7 +96,7 @@ func (e *OversizedError) Error() string {
 // values return an error.
 func ChunkByFile(changes []Source, maxBytes int) ([]Chunk, error) {
 	if maxBytes <= 0 {
-		return nil, errInvalid("maxBytes must be > 0, got " + itoa(maxBytes))
+		return nil, errors.New("diff: maxBytes must be > 0, got " + strconv.Itoa(maxBytes))
 	}
 
 	var chunks []Chunk
@@ -237,7 +243,7 @@ func hunkRanges(lines []string) []hunkRange {
 	var ranges []hunkRange
 	preambleEnd := len(lines)
 	for i, line := range lines {
-		if hasPrefix(line, "@@") && hasSuffix(line, "@@") {
+		if strings.HasPrefix(line, "@@") && strings.HasSuffix(line, "@@") {
 			preambleEnd = i
 			break
 		}
@@ -247,7 +253,7 @@ func hunkRanges(lines []string) []hunkRange {
 	}
 	hunkStarts := []int{}
 	for i, line := range lines {
-		if hasPrefix(line, "@@") && hasSuffix(line, "@@") {
+		if strings.HasPrefix(line, "@@") && strings.HasSuffix(line, "@@") {
 			hunkStarts = append(hunkStarts, i)
 		}
 	}
@@ -343,43 +349,3 @@ func EstimateTokens(chunks []Chunk) int {
 	return total / 4
 }
 
-func hasPrefix(s, p string) bool {
-	return len(s) >= len(p) && s[:len(p)] == p
-}
-
-func hasSuffix(s, p string) bool {
-	return len(s) >= len(p) && s[len(s)-len(p):] == p
-}
-
-// errInvalid returns a sentinel error; kept as a small helper
-// because errors.New would pull in the standard library import
-// for one use.
-func errInvalid(msg string) error { return &invalidErr{msg: msg} }
-
-type invalidErr struct{ msg string }
-
-func (e *invalidErr) Error() string { return "diff: " + e.msg }
-
-// itoa formats an int without importing strconv. Used by the
-// OversizedError message so the package stays stdlib-only.
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	var b [20]byte
-	i := len(b)
-	for n > 0 {
-		i--
-		b[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if neg {
-		i--
-		b[i] = '-'
-	}
-	return string(b[i:])
-}
