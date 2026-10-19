@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"strings"
 	"time"
 
 	"github.com/inful/decide"
@@ -47,11 +46,10 @@ type clientDeps struct {
 	WorkDir string
 
 	// Policy + review tunables.
-	Policy       *policy.Policy
-	CommentMode  string
-	BotUsername  string
-	DryRun       bool
-	Retries      int
+	Policy      *policy.Policy
+	BotUsername string
+	DryRun      bool
+	Retries     int
 	RetryBackoff time.Duration
 
 	// MaxOutputTokens sets the per-generation max_tokens sent
@@ -409,17 +407,4 @@ func buildDecisionRunner(deps clientDeps) reviewer.DecisionRunner {
 	}
 	client := decide.New(deps.DecisionAPI, decide.WithToken(deps.DecisionToken))
 	return decision.NewAdapter(client, deps.Logger)
-}
-
-// ParseCommentMode kept for the ReviewCmd enum binding; the
-// review subcommand no longer uses comment-mode (PR #3 wires
-// summary post policy into the orchestrator directly). Kept
-// as a stub so the existing CLI flag stays parseable.
-func ParseCommentMode(s string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "", "both", "inline-only", "summary-only", "inline", "summary":
-		return strings.ToLower(strings.TrimSpace(s)), nil
-	default:
-		return "", fmt.Errorf("review: unknown comment-mode %q", s)
-	}
 }
