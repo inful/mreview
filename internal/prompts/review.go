@@ -202,4 +202,3 @@ func writeChunk(b *strings.Builder, c diff.Chunk) {
 	b.WriteString("=== End ")
 	b.WriteString(label.String())
 }
-
