@@ -18,6 +18,7 @@ package prompts
 import (
 	_ "embed"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/inful/mreview/internal/ci/artifact"
@@ -97,7 +98,7 @@ type PriorFinding struct {
 func ReviewUserPrompt(meta ReviewMetadata, chunks []diff.Chunk, artifactSet artifact.Set, priorFindings []PriorFinding) string {
 	var b strings.Builder
 	b.WriteString("Merge request: !")
-	b.WriteString(itoa(meta.IID))
+	b.WriteString(strconv.FormatInt(meta.IID, 10))
 	b.WriteString(" ")
 	if meta.Title != "" {
 		b.WriteString(meta.Title)
@@ -185,9 +186,9 @@ func writeChunk(b *strings.Builder, c diff.Chunk) {
 	if c.Part > 0 {
 		// (part N/M)
 		label.WriteString(" (part ")
-		label.WriteString(itoa(int64(c.Part)))
+		label.WriteString(strconv.FormatInt(int64(c.Part), 10))
 		label.WriteString("/")
-		label.WriteString(itoa(int64(c.TotalParts)))
+		label.WriteString(strconv.FormatInt(int64(c.TotalParts), 10))
 		label.WriteString(")")
 	}
 	label.WriteString("\n")
@@ -200,29 +201,4 @@ func writeChunk(b *strings.Builder, c diff.Chunk) {
 	}
 	b.WriteString("=== End ")
 	b.WriteString(label.String())
-}
-
-// itoa formats an int without pulling strconv. The prompts
-// package is imported by the orchestrator; keeping it stdlib-
-// only avoids pulling new transitive deps.
-func itoa(n int64) string {
-	if n == 0 {
-		return "0"
-	}
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
 }

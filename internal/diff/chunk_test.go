@@ -2,6 +2,7 @@ package diff
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -66,7 +67,7 @@ func TestChunkByFile_SkipsEmpty(t *testing.T) {
 func TestChunkByFile_InvalidMaxBytes(t *testing.T) {
 	cases := []int{0, -1, -1000}
 	for _, n := range cases {
-		t.Run("maxBytes="+itoaForTest(n), func(t *testing.T) {
+		t.Run("maxBytes="+strconv.Itoa(n), func(t *testing.T) {
 			_, err := ChunkByFile(nil, n)
 			if err == nil {
 				t.Errorf("expected error for maxBytes=%d", n)
@@ -159,30 +160,4 @@ func asOversized(err error, target **OversizedError) bool {
 		return true
 	}
 	return false
-}
-
-// itoaForTest is a local itoa for test usage; the package's
-// itoa is unexported and tests live in the same package so
-// they could call it directly, but the explicit indirection
-// here keeps the dependency clean.
-func itoaForTest(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
 }

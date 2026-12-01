@@ -296,11 +296,20 @@ func (l *Loader) bundledLocked() map[string]Skill {
 }
 
 // fetchRemoteLocked lists the configured directory, fetches
-// each .md body, and merges into out. Remote wins on Name
-// collision with a bundled skill — the bundled entry is
-// silently replaced. A non-nil error is returned only for
-// catastrophic failures (list error); per-file fetch errors
-// are logged and skipped.
+// each .md body in parallel, and merges into out. Remote
+// wins on Name collision with a bundled skill — the bundled
+// entry is silently replaced. A non-nil error is returned
+// only for catastrophic failures (list error); per-file
+// fetch errors are logged and skipped.
+//
+// Parallelism: the per-file fetch is the hot path; the
+// earlier serial version issued one HTTP round-trip per
+// file, which made a 50-skill central repo add ~5–10s of
+// latency in any environment with a measurable RTT to
+// GitLab. The errgroup keeps a small concurrency cap (8)
+// to avoid piling up too many concurrent requests on the
+// GitLab API for a CI-hosted skills repo; 8 is well under
+// GitLab's documented per-user rate limits.
 //
 // Caller must hold l.mu.
 func (l *Loader) fetchRemoteLocked(ctx context.Context, out map[string]Skill) error {
@@ -309,28 +318,60 @@ func (l *Loader) fetchRemoteLocked(ctx context.Context, out map[string]Skill) er
 		return fmt.Errorf("skills: list %s/%s: %w", l.cfg.RepoPath, l.cfg.Directory, err)
 	}
 
+	// Filter to the .md blobs up front; the parallel pass
+	// only handles the work that actually produces skills.
+	type job struct {
+		node gitlab.TreeNode
+		body []byte
+		err  error
+	}
+	jobs := make(chan job, len(nodes))
 	for _, n := range nodes {
 		if !isMarkdownBlob(n) {
 			continue
 		}
-		body, err := l.cfg.Fetcher.GetRepositoryFileRaw(ctx, l.cfg.RepoPath, n.Path, l.cfg.Ref)
-		if err != nil {
+		jobs <- job{node: n}
+	}
+	close(jobs)
+
+	const fetchConcurrency = 8
+	var wg sync.WaitGroup
+	wg.Add(fetchConcurrency)
+	results := make([]job, 0, len(nodes))
+	var resultsMu sync.Mutex
+
+	worker := func() {
+		defer wg.Done()
+		for j := range jobs {
+			body, fetchErr := l.cfg.Fetcher.GetRepositoryFileRaw(ctx, l.cfg.RepoPath, j.node.Path, l.cfg.Ref)
+			resultsMu.Lock()
+			results = append(results, job{node: j.node, body: body, err: fetchErr})
+			resultsMu.Unlock()
+		}
+	}
+	for i := 0; i < fetchConcurrency; i++ {
+		go worker()
+	}
+	wg.Wait()
+
+	for _, r := range results {
+		if r.err != nil {
 			// Don't fail the whole load for one bad file.
 			// Log and skip; the agent sees the rest (and
 			// the bundled version of this name if any).
 			l.cfg.Logger.Warn("skills: fetch failed; skipping",
 				"repo", l.cfg.RepoPath,
-				"path", n.Path,
-				"err", err.Error(),
+				"path", r.node.Path,
+				"err", r.err.Error(),
 			)
 			continue
 		}
-		out[skillNameFromFilename(n.Name)] = Skill{
-			Name:        skillNameFromFilename(n.Name),
-			Path:        n.Path,
-			Description: extractDescription(body),
-			SHA:         n.ID,
-			Body:        body,
+		out[skillNameFromFilename(r.node.Name)] = Skill{
+			Name:        skillNameFromFilename(r.node.Name),
+			Path:        r.node.Path,
+			Description: extractDescription(r.body),
+			SHA:         r.node.ID,
+			Body:        r.body,
 		}
 	}
 	return nil

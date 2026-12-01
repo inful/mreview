@@ -1,7 +1,6 @@
 package config
 
 import (
-	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -150,10 +149,13 @@ func TestValidate_MissingRequired(t *testing.T) {
 	}
 }
 
-// TestServerConfig_StubIsAccepted pins the "server: stub kept
-// for back-compat" behaviour — old YAML files referencing the
-// dropped serve mode still parse cleanly without errors.
-func TestServerConfig_StubIsAccepted(t *testing.T) {
+// TestUnknownKeysAreSilentlyIgnored pins the load behaviour for
+// YAML keys that don't map to a File field — they're dropped
+// silently, so old config files with `server:` blocks (a block
+// that used to exist before the architecture reset) still parse
+// without error. Without this guarantee, every dropped server
+// block would become an error after the field's removal.
+func TestUnknownKeysAreSilentlyIgnored(t *testing.T) {
 	yaml := `
 gitlab:
   url: https://gitlab.com
@@ -167,13 +169,7 @@ server:
   workers: 8
 `
 	if _, err := Parse([]byte(yaml)); err != nil {
-		t.Errorf("legacy server: block should parse without error: %v", err)
-	}
-}
-
-func TestErrNotFoundIsDistinct(t *testing.T) {
-	if errors.Is(ErrNotFound, ErrNotFound) != true {
-		t.Error("ErrNotFound should be itself")
+		t.Errorf("yaml.v3 dropped-unknown-keys behaviour regressed; got %v", err)
 	}
 }
 

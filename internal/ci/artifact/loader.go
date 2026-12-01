@@ -35,6 +35,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 )
 
 // LoadResult is the outcome of one artifact load. Exactly
@@ -177,33 +178,10 @@ func readFile(path string) ([]byte, int64, error) {
 		// truncation marker in the prompt. Future enhancement:
 		// spill to disk.
 		truncNote := "\n\n[artifact truncated: kept first 1 MiB of " +
-			fmtInt(int64(len(data))) + " bytes]\n"
+			strconv.FormatInt(int64(len(data)), 10) + " bytes]\n"
 		data = append(data[:maxRead], []byte(truncNote)...)
 	}
 	return data, int64(len(data)), nil
-}
-
-// fmtInt formats an int64 without pulling strconv.
-func fmtInt(n int64) string {
-	if n == 0 {
-		return "0"
-	}
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	var buf [24]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
 }
 
 // errMissing is the sentinel for "file not present / empty

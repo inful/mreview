@@ -2,13 +2,9 @@ package main
 
 import (
 	"fmt"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
-
-	"github.com/inful/mreview/internal/config"
 )
 
 // Exit codes documented in README.md. Stable; CI scripts may depend on them.
@@ -141,107 +137,3 @@ func (e *ExitError) Error() string {
 
 // Unwrap allows errors.Is / errors.As to reach the wrapped cause.
 func (e *ExitError) Unwrap() error { return e.Wrapped }
-
-// resolveLLMSettings applies the LLM preset for model. CLI values
-// take precedence; preset values fill in when CLI values are unset.
-//
-// Returns the effective (maxBatchBytes, perChunkTimeout,
-// reasoningEffort). When no preset matches the model, the CLI
-// values pass through unchanged. Logs at Info when a preset fires
-// (or when a CLI flag overrides the preset's derived value) and
-// at Warn when the preset is dangling or the derivation is infeasible.
-func resolveLLMSettings(
-	cfg *config.File,
-	model string,
-	cliMaxBatchBytes int,
-	cliPerChunkTimeout time.Duration,
-	cliReasoningEffort string,
-	maxTokens int,
-	logger *slog.Logger,
-) (int, time.Duration, string) {
-	maxBatchBytes := cliMaxBatchBytes
-	perChunkTimeout := cliPerChunkTimeout
-	reasoningEffort := cliReasoningEffort
-
-	presetName, preset, ok := cfg.ApplyPreset(model)
-	if !ok {
-		// presetName is non-empty when the model mapped to a name
-		// that has no matching preset definition — log loudly so
-		// the operator notices the misconfiguration.
-		if presetName != "" {
-			logger.Warn("LLM preset references unknown name; ignoring",
-				"model", model,
-				"preset", presetName,
-			)
-		}
-		return maxBatchBytes, perChunkTimeout, reasoningEffort
-	}
-
-	logger.Info("LLM preset applied",
-		"preset", presetName,
-		"model", model,
-		"context_window", preset.ContextWindow,
-	)
-
-	if maxBatchBytes == 0 {
-		switch {
-		case preset.MaxBatchBytes > 0:
-			// Preset-supplied override wins over the derivation.
-			// Operators tune this for models whose effective context
-			// is smaller than their advertised window, or for
-			// models that can't process a packed batch within
-			// PerChunkTimeout even when the prompt technically fits.
-			maxBatchBytes = preset.MaxBatchBytes
-			logger.Info("max_batch_bytes from preset",
-				"preset", presetName,
-				"max_batch_bytes", maxBatchBytes,
-				"context_window", preset.ContextWindow,
-				"max_tokens", maxTokens,
-				"derived_value", config.DeriveMaxBatchBytes(preset.ContextWindow, maxTokens),
-			)
-		default:
-			derived := config.DeriveMaxBatchBytes(preset.ContextWindow, maxTokens)
-			if derived > 0 {
-				maxBatchBytes = derived
-				logger.Info("max_batch_bytes derived from preset",
-					"preset", presetName,
-					"context_window", preset.ContextWindow,
-					"max_tokens", maxTokens,
-					"max_batch_bytes", derived,
-				)
-			} else {
-				logger.Warn("max_batch_bytes derivation infeasible; packing disabled",
-					"preset", presetName,
-					"context_window", preset.ContextWindow,
-					"max_tokens", maxTokens,
-				)
-			}
-		}
-	} else {
-		logger.Info("max_batch_bytes override (CLI flag wins over preset)",
-			"preset", presetName,
-			"cli_value", maxBatchBytes,
-			"derived_value", config.DeriveMaxBatchBytes(preset.ContextWindow, maxTokens),
-		)
-	}
-
-	if perChunkTimeout == 0 {
-		if d, valid := config.ParsePresetTimeout(preset.PerChunkTimeout); valid {
-			perChunkTimeout = d
-			logger.Info("per_chunk_timeout from preset",
-				"preset", presetName,
-				"per_chunk_timeout", d,
-			)
-		}
-	}
-
-	if reasoningEffort == "" && preset.ReasoningEffort != "" {
-		reasoningEffort = preset.ReasoningEffort
-		logger.Info("reasoning_effort from preset",
-			"preset", presetName,
-			"reasoning_effort", reasoningEffort,
-		)
-	}
-
-	return maxBatchBytes, perChunkTimeout, reasoningEffort
-}
