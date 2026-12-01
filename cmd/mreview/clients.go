@@ -46,10 +46,10 @@ type clientDeps struct {
 	WorkDir string
 
 	// Policy + review tunables.
-	Policy      *policy.Policy
-	BotUsername string
-	DryRun      bool
-	Retries     int
+	Policy       *policy.Policy
+	BotUsername  string
+	DryRun       bool
+	Retries      int
 	RetryBackoff time.Duration
 
 	// MaxOutputTokens sets the per-generation max_tokens sent

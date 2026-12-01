@@ -137,4 +137,3 @@ func (e *ExitError) Error() string {
 
 // Unwrap allows errors.Is / errors.As to reach the wrapped cause.
 func (e *ExitError) Unwrap() error { return e.Wrapped }
-
